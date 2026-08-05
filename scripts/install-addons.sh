@@ -215,6 +215,20 @@ step "Installing ArgoCD ${ARGOCD_VERSION}"
     k "create namespace argocd --dry-run=client -o yaml | kubectl apply -f -"
     k "-n argocd apply -f https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
 
+    # Track resources by annotation rather than by the app.kubernetes.io/instance
+    # label, which is ArgoCD's default.
+    #
+    # Helm sets that label to the RELEASE name. This release is called `todo` and
+    # the Application is called `todo-app`, so with label tracking ArgoCD reads
+    # instance=todo, concludes an Application named `todo` owns the objects, and
+    # emits a SharedResourceWarning for every resource in the chart — naming an
+    # Application that does not exist. Annotation tracking uses a key ArgoCD
+    # writes and owns, so Helm's label cannot be mistaken for ownership.
+    #
+    # Patched before the controller starts serving so it is read at startup; on an
+    # existing install this needs a restart of the application controller.
+    k "-n argocd patch cm argocd-cm --type merge -p '{\"data\":{\"application.resourceTrackingMethod\":\"annotation\"}}'"
+
     info "waiting for the server (this pulls several images)"
     k "-n argocd rollout status deployment/argocd-server --timeout=8m"
     k "-n argocd rollout status deployment/argocd-repo-server --timeout=5m"

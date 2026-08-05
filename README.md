@@ -23,6 +23,13 @@ The consolidated requirements this was built against are in
 
 ## Contents
 
+New here? **[docs/](docs/)** is the guided path: [what you need to
+install](docs/prerequisites.md) → [the architecture, in six
+diagrams](docs/architecture.md) → [the runbook](INSTALL.md) → [how to prove it
+works](docs/verification.md). What the lab taught us the hard way is in
+[.claude/lessons/](.claude/lessons/). This file is the design rationale behind all
+of it.
+
 - [Architecture](#architecture)
 - [Quickstart](#quickstart)
 - [What each piece does](#what-each-piece-does)
@@ -55,7 +62,7 @@ The consolidated requirements this was built against are in
                      │  argocd              │   └──────────────┘  │ 1 vCPU / 1G    │
                      │  external-secrets    │──────────────────────▶ ufw: /24      │
                      │  reloader            │   reads secrets      └────────────────┘
-                     │ 4 vCPU / 6G          │
+                     │ 4 vCPU / 8G          │
                      └──────────────────────┘
                               ▲
                               │ pulls desired state
