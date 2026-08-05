@@ -1,0 +1,87 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "todo-app.fullname" . }}-test
+  labels:
+    # Component-scoped, not the web pods' selector labels — otherwise the
+    # Deployment's required podAntiAffinity makes this pod unschedulable and
+    # `helm test` hangs rather than reporting anything useful. Same reasoning as
+    # the migration Job.
+    {{- include "todo-app.componentSelectorLabels" (list . "test") | nindent 4 }}
+    helm.sh/chart: {{ include "todo-app.chart" . }}
+  annotations:
+    helm.sh/hook: test
+    # before-hook-creation only. Adding hook-succeeded deletes the pod the
+    # instant it passes, and `helm test --logs` then fails with
+    # "pods todo-todo-app-test not found" — the output you actually wanted is
+    # destroyed on the success path. Leaving the pod means its logs are
+    # readable either way; the next run replaces it.
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: test
+      image: curlimages/curl:8.11.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      command:
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+          BASE="http://{{ include "todo-app.fullname" . }}:{{ .Values.service.port }}"
+
+          # Reaching the Service by name puts the Service name in the Host
+          # header, and DJANGO_ALLOWED_HOSTS does not list it — the prod profile
+          # scopes that setting to real hostnames on purpose. Django answers 400
+          # DisallowedHost, `curl -sf` exits non-zero, and `set -e` ends the run
+          # at the first check with no output explaining why.
+          #
+          # Same fix as the probes in deployment.yaml: send a name the
+          # application already accepts, rather than widening ALLOWED_HOSTS to
+          # make a test pass.
+          {{- with .Values.probes.hostHeader }}
+          CURL="curl -sf -H Host:{{ . }}"
+          {{- else }}
+          CURL="curl -sf"
+          {{- end }}
+
+          echo "==> liveness"
+          ${CURL} "${BASE}/healthz" | grep -q '"status": "ok"'
+          echo "    ok"
+
+          echo "==> readiness (PostgreSQL and Redis reachable from the pods)"
+          body="$(${CURL} "${BASE}/readyz")"
+          echo "${body}"
+          echo "${body}" | grep -q '"status": "ready"'
+          echo "    ok"
+
+          echo "==> todo list renders"
+          ${CURL} -L "${BASE}/todos/" | grep -q "served from"
+          echo "    ok"
+
+          # First request after a cold start reads PostgreSQL and warms Redis;
+          # the second must be served from the cache. If this fails, the
+          # cache-aside layer is broken even though every page still renders.
+          echo "==> cache-aside: second read is served from Redis"
+          ${CURL} -L "${BASE}/todos/" >/dev/null
+          if ${CURL} -L "${BASE}/todos/" | grep -q "served from <strong>redis</strong>"; then
+            echo "    ok"
+          else
+            echo "    FAILED: expected a Redis-served response on the second request"
+            exit 1
+          fi
+
+          echo "all checks passed"
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 64Mi}

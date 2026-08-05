@@ -1,0 +1,100 @@
+---
+# Baseline applied to every node: packages, time, and a default-deny firewall.
+
+- name: Set the timezone
+  community.general.timezone:
+    name: "{{ lab_timezone }}"
+
+- name: Install baseline packages
+  # Retried because this task is the playbook's only hard dependency on a
+  # third-party mirror being fast. archive.ubuntu.com has been observed taking
+  # five seconds just to complete a TCP handshake from these VMs, and at that
+  # latency a run can exhaust apt's own timeouts and fail the whole play on its
+  # third task — with everything after it untouched. Three attempts turn a slow
+  # mirror into a slow run rather than a failed one.
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - htop
+      - jq
+      - net-tools
+      - python3-pip
+      - rsync
+      - ufw
+      - unzip
+      - vim
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  register: common_apt
+  until: common_apt is succeeded
+  retries: 3
+  delay: 15
+
+- name: Keep clocks in sync
+  ansible.builtin.systemd:
+    name: systemd-timesyncd
+    enabled: true
+    state: started
+
+# --- firewall ---------------------------------------------------------------
+# Default deny inbound, with per-service rules added by the roles that own
+# those services. Doing it here rather than per-role means the deny is applied
+# once and cannot be forgotten.
+
+- name: Allow SSH before enabling the firewall
+  # Ordering matters: enabling a default-deny policy before this rule exists
+  # locks Ansible out of the host it is configuring.
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: Deny inbound traffic by default
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+
+- name: Allow outbound traffic by default
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+
+# Enabling ufw tears down the SSH connection Ansible is running over. The rule
+# above means a NEW connection is accepted, but the established one dies
+# mid-task, and the worker then blocks on a dead socket — the play hangs rather
+# than fails, on every host, on every clean run.
+#
+# The fix is to not wait for the reply (async/poll: 0) and re-establish the
+# connection afterwards. Both tasks are guarded on the current state rather than
+# run unconditionally: a fire-and-forget task reports `changed` every time,
+# because Ansible never collects its result, and that would make the playbook
+# permanently non-idempotent — which scripts/verify-infra.sh asserts against.
+- name: Check whether the firewall is already active
+  ansible.builtin.command: ufw status
+  register: ufw_state
+  changed_when: false
+
+- name: Enable the firewall
+  community.general.ufw:
+    state: enabled
+  async: 60
+  poll: 0
+  when: "'Status: active' not in ufw_state.stdout"
+
+- name: Wait for SSH to come back after the firewall dropped it
+  ansible.builtin.wait_for_connection:
+    delay: 3
+    timeout: 120
+  when: "'Status: active' not in ufw_state.stdout"
+
+- name: Raise the open file limit
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/99-lab.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (roles/common)
+      * soft nofile 65535
+      * hard nofile 65535

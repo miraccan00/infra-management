@@ -1,0 +1,14 @@
+---
+- name: Restart vault
+  # A restart SEALS Vault again — that is how Vault works, not a bug in this
+  # handler. After any change that restarts the service, the operator must
+  # re-run scripts/vault-unseal.sh. INSTALL.md says so in the runbook.
+  ansible.builtin.systemd:
+    name: vault
+    state: restarted
+    daemon_reload: true
+
+- name: Update CA trust
+  ansible.builtin.command:
+    cmd: update-ca-certificates
+  changed_when: true

@@ -1,0 +1,49 @@
+---
+kind_version: "v0.25.0"
+
+# kubectl_version and helm_version deliberately live in group_vars/all.yml
+# rather than here: the control node and the kind host must install the same
+# versions, and a role default would let the two drift apart silently.
+
+kind_cluster_name: "todo-lab"
+kind_config_src: "/opt/infra/kind/kind-cluster.yaml"
+kind_config_dest: "/home/vagrant/kind-cluster.yaml"
+
+# Rendered on the kind host, then rewritten to point at the host's lab address
+# so the control node can use the same file.
+kind_kubeconfig: "/home/vagrant/.kube/config"
+
+# --- Cilium -----------------------------------------------------------------
+kind_cilium_version: "1.17.1"
+kind_cilium_namespace: "kube-system"
+
+# Kubernetes-delegated IPAM, so pods keep the podCIDRs kubeadm hands out from
+# networking.podSubnet (10.244.0.0/16). Cilium's own cluster-pool default is
+# 10.0.0.0/8, which would silently invalidate every CIDR referenced in the
+# chart's NetworkPolicy and in the documentation.
+kind_cilium_ipam_mode: "kubernetes"
+
+# --- Gateway API ------------------------------------------------------------
+# CRDs must exist BEFORE Cilium starts with gatewayAPI.enabled, or it comes up
+# without the controller and never creates the GatewayClass.
+kind_gateway_api_version: "v1.2.1"
+kind_gateway_api_channel: "standard"
+
+kind_gateway_api_repo: "https://github.com/kubernetes-sigs/gateway-api"
+kind_gateway_api_raw: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api"
+
+kind_gateway_api_crd_path: >-
+  releases/download/{{ kind_gateway_api_version }}/{{ kind_gateway_api_channel }}-install.yaml
+kind_gateway_api_crd_url: "{{ kind_gateway_api_repo }}/{{ kind_gateway_api_crd_path }}"
+
+# TLSRoute lives in the EXPERIMENTAL channel, not the standard one, and Cilium's
+# Gateway controller watches it unconditionally. See the task that applies it.
+kind_gateway_api_tlsroute_path: "config/crd/experimental/gateway.networking.k8s.io_tlsroutes.yaml"
+kind_gateway_api_tlsroute_crd_url: >-
+  {{ kind_gateway_api_raw }}/{{ kind_gateway_api_version }}/{{ kind_gateway_api_tlsroute_path }}
+
+# Which node opens the Gateway listener. Must match the node label set in
+# kind-cluster.yaml, which is also the node carrying the 80/443 port mappings.
+kind_gateway_hostnetwork_node_label: "ingress-ready"
+
+kind_install_metrics_server: true

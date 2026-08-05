@@ -1,0 +1,123 @@
+{{- if .Values.redis.inClusterEnabled }}
+{{/*
+In-cluster Redis for CI and throwaway clusters.
+
+Same reasoning as the PostgreSQL StatefulSet next door: minimal on purpose,
+official image, no vendor chart. The lab's real Redis is on the database VM.
+
+Configuration matches what the Ansible role applies to that VM — allkeys-lru
+eviction and appendonly persistence — so behaviour is the same in both places.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "todo-app.fullname" . }}-redis
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  clusterIP: None
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+  selector:
+    {{- include "todo-app.componentSelectorLabels" (list . "redis") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "todo-app.fullname" . }}-redis
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  serviceName: {{ include "todo-app.fullname" . }}-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "todo-app.componentSelectorLabels" (list . "redis") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "todo-app.componentSelectorLabels" (list . "redis") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # The official redis image runs as UID 999.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: "{{ .Values.redis.inCluster.image }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          command:
+            - sh
+            - -c
+            # The password comes from the environment rather than a rendered
+            # config file, so it never sits on disk inside the container.
+            - >-
+              exec redis-server
+              --requirepass "$REDIS_PASSWORD"
+              --appendonly yes
+              --appendfsync everysec
+              --maxmemory {{ .Values.redis.inCluster.maxmemory }}
+              --maxmemory-policy allkeys-lru
+              --dir /data
+          ports:
+            - name: redis
+              containerPort: 6379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: REDIS_PASSWORD
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -a \"$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.redis.inCluster.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        {{- if not .Values.redis.inCluster.persistence.enabled }}
+        - name: data
+          emptyDir:
+            sizeLimit: {{ .Values.redis.inCluster.persistence.size }}
+        {{- end }}
+  {{- if .Values.redis.inCluster.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.redis.inCluster.persistence.size }}
+        {{- with .Values.redis.inCluster.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+  {{- end }}
+{{- end }}

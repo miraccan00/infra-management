@@ -1,0 +1,48 @@
+{{ ansible_managed | comment }}
+# Rendered by roles/vault. Edit the role, not this file.
+
+ui = true
+
+# Raft integrated storage. Single node here; the same config extends to a real
+# cluster by adding retry_join blocks.
+storage "raft" {
+  path    = "{{ vault_data_dir }}"
+  node_id = "{{ vault_node_id }}"
+}
+
+listener "tcp" {
+  address      = "0.0.0.0:{{ vault_port }}"
+  cluster_address = "0.0.0.0:{{ vault_cluster_port }}"
+{% if vault_tls_enabled %}
+  tls_disable      = false
+  tls_cert_file    = "{{ vault_tls_dir }}/vault.crt"
+  tls_key_file     = "{{ vault_tls_dir }}/vault.key"
+  tls_min_version  = "tls12"
+{% else %}
+  # TLS off. Only ever acceptable on an isolated host, and not what this lab does.
+  tls_disable = true
+{% endif %}
+}
+
+api_addr     = "https://{{ vault_host_ip }}:{{ vault_port }}"
+cluster_addr = "https://{{ vault_host_ip }}:{{ vault_cluster_port }}"
+
+# mlock keeps decrypted secrets out of swap. The systemd unit grants
+# CAP_IPC_LOCK so this works without running Vault as root.
+disable_mlock = false
+
+# No auto-unseal stanza on purpose.
+#
+# seal "awskms" / "transit" would let Vault unseal itself on boot. That is the
+# right answer in a cloud environment with a managed KMS, and the wrong answer
+# here: it would mean the unseal material lives on or near this host, so anyone
+# who can reach the host can reach the secrets. In this lab a human holds the
+# key shares and unseals deliberately — including after every reboot.
+
+log_level  = "info"
+log_format = "json"
+
+telemetry {
+  disable_hostname          = true
+  prometheus_retention_time = "24h"
+}

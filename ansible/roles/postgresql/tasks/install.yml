@@ -1,0 +1,54 @@
+---
+# Install from PGDG rather than Ubuntu's archive.
+#
+# Ubuntu 22.04 ships PostgreSQL 14. Pinning the major version explicitly means
+# the lab, CI and any future production install agree, instead of drifting with
+# whatever the base image happens to carry.
+
+- name: Install prerequisites
+  ansible.builtin.apt:
+    name:
+      - acl              # required for become_user to non-root (postgres)
+      - gnupg
+      - python3-psycopg2 # the community.postgresql modules run on this host
+      - libpq-dev
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Fetch the PGDG signing key
+  ansible.builtin.get_url:
+    url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    dest: /etc/apt/keyrings/pgdg.asc
+    mode: "0644"
+
+- name: Add the PGDG repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/etc/apt/keyrings/pgdg.asc]
+      https://apt.postgresql.org/pub/repos/apt
+      {{ ansible_distribution_release }}-pgdg main
+    filename: pgdg
+    state: present
+    update_cache: true
+
+- name: Install PostgreSQL {{ postgresql_version }}
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ postgresql_version }}"
+      - "postgresql-client-{{ postgresql_version }}"
+      - "postgresql-contrib-{{ postgresql_version }}"
+    state: present
+  notify: Restart postgresql
+
+- name: Ensure the service is enabled and running
+  ansible.builtin.systemd:
+    name: "{{ postgresql_service }}"
+    enabled: true
+    state: started

@@ -1,0 +1,130 @@
+{{- if .Values.postgresql.inClusterEnabled }}
+{{/*
+In-cluster PostgreSQL for CI and throwaway clusters.
+
+Deliberately minimal: one instance, no replication, no connection pooler, no
+backups. It exists so `helm install` produces a working stack on a machine with
+no database, which is what CI needs. The lab's real database is the
+Ansible-provisioned VM, and anything genuinely production-bound should use a
+managed service rather than either of these.
+
+Official postgres image rather than a vendor chart — see the note in Chart.yaml
+about Bitnami withdrawing their images from Docker Hub.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "todo-app.fullname" . }}-postgresql
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  # Headless: there is exactly one instance and no need for a virtual IP in
+  # front of it, and it gives the StatefulSet stable per-pod DNS.
+  clusterIP: None
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+  selector:
+    {{- include "todo-app.componentSelectorLabels" (list . "postgresql") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "todo-app.fullname" . }}-postgresql
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  serviceName: {{ include "todo-app.fullname" . }}-postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "todo-app.componentSelectorLabels" (list . "postgresql") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "todo-app.componentSelectorLabels" (list . "postgresql") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # The official postgres image runs as UID 999.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgresql
+          image: "{{ .Values.postgresql.inCluster.image }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: {{ .Values.postgresql.external.database | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgresql.external.username | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            # The image would otherwise initialise the cluster directly in the
+            # mount root, which fails on volumes that come with a lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_INITDB_ARGS
+              value: "--auth-host=scram-sha-256"
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgresql.external.username | quote }}, "-d", {{ .Values.postgresql.external.database | quote }}]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.postgresql.external.username | quote }}]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            {{- toYaml .Values.postgresql.inCluster.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: run
+          emptyDir: {}
+        {{- if not .Values.postgresql.inCluster.persistence.enabled }}
+        # Ephemeral in CI: the cluster is destroyed after the run, and a PVC
+        # would only add a provisioning step that can fail.
+        - name: data
+          emptyDir:
+            sizeLimit: {{ .Values.postgresql.inCluster.persistence.size }}
+        {{- end }}
+  {{- if .Values.postgresql.inCluster.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.postgresql.inCluster.persistence.size }}
+        {{- with .Values.postgresql.inCluster.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+  {{- end }}
+{{- end }}

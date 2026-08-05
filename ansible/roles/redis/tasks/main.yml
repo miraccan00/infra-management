@@ -1,0 +1,81 @@
+---
+# Redis for the application's sessions and cache-aside layer.
+#
+# Both workloads are loss-tolerant in different ways: the cache can always be
+# rebuilt from PostgreSQL, and sessions cost users a re-login. That shapes every
+# choice below — eviction over refusal, everysec over always.
+
+- name: Resolve the Redis password
+  ansible.builtin.set_fact:
+    redis_resolved_password: >-
+      {{ vault_redis_password if vault_redis_password is defined
+         else lookup('password', redis_generated_password_path
+                     + ' length=32 chars=ascii_letters,digits') }}
+  no_log: true
+
+- name: Install Redis
+  ansible.builtin.apt:
+    name:
+      - redis-server
+      - redis-tools
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the data directory
+  ansible.builtin.file:
+    path: "{{ redis_data_dir }}"
+    state: directory
+    owner: redis
+    group: redis
+    mode: "0750"
+
+- name: Deploy redis.conf
+  ansible.builtin.template:
+    src: redis.conf.j2
+    dest: "{{ redis_config_file }}"
+    owner: redis
+    group: redis
+    mode: "0640"
+  notify: Restart redis
+
+- name: Ensure Redis is enabled and running
+  ansible.builtin.systemd:
+    name: "{{ redis_service }}"
+    enabled: true
+    state: started
+
+- name: Apply configuration before verifying
+  ansible.builtin.meta: flush_handlers
+
+- name: Allow Redis from the lab subnet only
+  # Redis has no user model in this configuration, so requirepass is the entire
+  # authentication story. The firewall rule is not defence in depth here so much
+  # as the other half of the control.
+  community.general.ufw:
+    rule: allow
+    src: "{{ redis_allowed_cidr }}"
+    port: "{{ redis_port }}"
+    proto: tcp
+    comment: "Redis from the lab subnet (roles/redis)"
+
+- name: Verify Redis answers over TCP with the configured password
+  # db_host_ip rather than ansible_default_ipv4.address: the default route on
+  # these VMs is the NAT interface, so that fact is 10.0.2.15 and not the lab
+  # address Redis is bound to and firewalled for.
+  ansible.builtin.command:
+    cmd: >-
+      redis-cli -h {{ db_host_ip }}
+      -p {{ redis_port }}
+      -a {{ redis_resolved_password }}
+      --no-auth-warning ping
+  register: redis_ping
+  changed_when: false
+  failed_when: "'PONG' not in redis_ping.stdout"
+  no_log: true
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      Redis reachable on {{ db_host_ip }}:{{ redis_port }}
+      ({{ redis_maxmemory }}, {{ redis_maxmemory_policy }})

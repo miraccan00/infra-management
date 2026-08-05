@@ -1,0 +1,120 @@
+---
+# Self-signed CA plus a server certificate for Vault.
+#
+# A private CA rather than a bare self-signed certificate: External Secrets
+# Operator has to *verify* the certificate, and giving it a CA to trust is the
+# only way to do that without disabling verification altogether. `insecure: true`
+# on a secret store is not a configuration, it is a decision to stop
+# authenticating the thing holding every credential you own.
+#
+# Guarded by `creates:` so re-running the playbook does not mint a new CA and
+# invalidate the bundle already distributed to the cluster.
+
+- name: Generate the CA private key
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ vault_tls_dir }}/vault-ca.key 4096
+    creates: "{{ vault_tls_dir }}/vault-ca.key"
+
+- name: Generate the CA certificate
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -x509 -new -nodes
+      -key {{ vault_tls_dir }}/vault-ca.key
+      -sha256 -days {{ vault_tls_days }}
+      -subj "/CN={{ vault_tls_ca_cn }}/O=todo-lab"
+      -out {{ vault_tls_dir }}/vault-ca.crt
+    creates: "{{ vault_tls_dir }}/vault-ca.crt"
+
+- name: Write the server certificate OpenSSL config
+  # The SAN list is what actually matters: Go's TLS stack ignores the Common
+  # Name entirely, so a certificate without the IP in subjectAltName fails
+  # verification no matter what CN says.
+  ansible.builtin.copy:
+    dest: "{{ vault_tls_dir }}/server.cnf"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0640"
+    content: |
+      [req]
+      distinguished_name = req_distinguished_name
+      req_extensions     = v3_req
+      prompt             = no
+
+      [req_distinguished_name]
+      CN = {{ vault_tls_cert_cn }}
+      O  = todo-lab
+
+      [v3_req]
+      basicConstraints = CA:FALSE
+      keyUsage         = digitalSignature, keyEncipherment
+      extendedKeyUsage = serverAuth
+      subjectAltName   = @alt_names
+
+      [alt_names]
+      {% for name in vault_tls_sans %}
+      DNS.{{ loop.index }} = {{ name }}
+      {% endfor %}
+      IP.1 = {{ vault_host_ip }}
+      IP.2 = 127.0.0.1
+
+- name: Generate the server private key
+  ansible.builtin.command:
+    cmd: openssl genrsa -out {{ vault_tls_dir }}/vault.key 4096
+    creates: "{{ vault_tls_dir }}/vault.key"
+
+- name: Generate the server CSR
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -new
+      -key {{ vault_tls_dir }}/vault.key
+      -config {{ vault_tls_dir }}/server.cnf
+      -out {{ vault_tls_dir }}/vault.csr
+    creates: "{{ vault_tls_dir }}/vault.csr"
+
+- name: Sign the server certificate
+  ansible.builtin.command:
+    cmd: >-
+      openssl x509 -req
+      -in {{ vault_tls_dir }}/vault.csr
+      -CA {{ vault_tls_dir }}/vault-ca.crt
+      -CAkey {{ vault_tls_dir }}/vault-ca.key
+      -CAcreateserial
+      -out {{ vault_tls_dir }}/vault.crt
+      -days {{ vault_tls_days }}
+      -sha256
+      -extensions v3_req
+      -extfile {{ vault_tls_dir }}/server.cnf
+    creates: "{{ vault_tls_dir }}/vault.crt"
+  notify: Restart vault
+
+- name: Restrict the private keys
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0600"
+  loop:
+    - "{{ vault_tls_dir }}/vault-ca.key"
+    - "{{ vault_tls_dir }}/vault.key"
+
+- name: Make the certificates readable by Vault
+  ansible.builtin.file:
+    path: "{{ item }}"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0644"
+  loop:
+    - "{{ vault_tls_dir }}/vault-ca.crt"
+    - "{{ vault_tls_dir }}/vault.crt"
+
+- name: Trust the CA host-wide
+  # So `vault` and `curl` on this host work without -tls-skip-verify, which
+  # keeps the operator runbook free of flags that disable verification.
+  ansible.builtin.copy:
+    src: "{{ vault_tls_dir }}/vault-ca.crt"
+    dest: /usr/local/share/ca-certificates/vault-ca.crt
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Update CA trust

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+{{ ansible_managed | comment }}
+# Nightly logical backup of {{ postgresql_app_database }}, with rotation.
+
+set -euo pipefail
+
+BACKUP_DIR="{{ postgresql_backup_dir }}"
+DATABASE="{{ postgresql_app_database }}"
+RETENTION_DAYS={{ postgresql_backup_retention_days }}
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+TARGET="${BACKUP_DIR}/${DATABASE}-${STAMP}.sql.gz"
+
+log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
+
+log "dumping ${DATABASE} to ${TARGET}"
+
+# Write to a temporary name and move into place only on success. Without this, a
+# dump interrupted halfway leaves a truncated file that looks like a backup and
+# rotation will happily keep it while deleting a good older one.
+TMP="${TARGET}.partial"
+
+if ! pg_dump --format=plain --no-owner --no-privileges "${DATABASE}" | gzip -9 > "${TMP}"; then
+    log "ERROR: pg_dump failed"
+    rm -f "${TMP}"
+    exit 1
+fi
+
+if [ ! -s "${TMP}" ]; then
+    log "ERROR: dump is empty"
+    rm -f "${TMP}"
+    exit 1
+fi
+
+mv "${TMP}" "${TARGET}"
+chmod 0600 "${TARGET}"
+log "wrote $(du -h "${TARGET}" | cut -f1)"
+
+# Rotation runs only after a successful dump, so a run of failures can never
+# delete the last good backup.
+log "removing dumps older than ${RETENTION_DAYS} days"
+find "${BACKUP_DIR}" -name "${DATABASE}-*.sql.gz" -type f -mtime "+${RETENTION_DAYS}" -print -delete
+
+log "remaining: $(find "${BACKUP_DIR}" -name "${DATABASE}-*.sql.gz" -type f | wc -l) file(s)"
+log "done"

@@ -1,0 +1,50 @@
+---
+# HashiCorp Vault. Nothing here is a secret — the unseal keys and root token are
+# produced by `vault operator init`, which this role deliberately never runs.
+
+vault_version: "1.18.3"
+vault_port: 8200
+vault_cluster_port: 8201
+
+vault_user: vault
+vault_group: vault
+
+vault_home: /opt/vault
+vault_data_dir: /opt/vault/data
+vault_config_dir: /etc/vault.d
+vault_tls_dir: /opt/vault/tls
+vault_log_dir: /var/log/vault
+
+# Raft (integrated storage) rather than the file backend: it is what HashiCorp
+# recommends for new deployments, and it gives `vault operator raft snapshot`
+# for backups, which the file backend does not.
+vault_storage: raft
+vault_node_id: "vault-1"
+
+# TLS is on. Secrets crossing the lab network in plaintext would defeat the
+# point of introducing Vault at all. The CA and server certificate are generated
+# on the host by this role; the CA bundle is fetched to the control node so the
+# ClusterSecretStore can trust it.
+vault_tls_enabled: true
+vault_tls_ca_cn: "todo-lab Vault CA"
+vault_tls_cert_cn: "vault.lab"
+vault_tls_days: 3650
+vault_tls_sans:
+  - "vault"
+  - "vault.lab"
+  - "localhost"
+
+vault_allowed_cidr: "192.168.56.0/24"
+
+# Paths inside Vault that the application's secrets live at. Referenced by
+# scripts/vault-configure.sh and by the chart's ExternalSecret.
+vault_kv_mount: "secret"
+vault_app_path: "todo-app/production"
+vault_policy_name: "todo-app-read"
+vault_k8s_auth_path: "kubernetes"
+vault_k8s_role: "todo-app"
+vault_app_namespace: "todo"
+vault_app_serviceaccount: "todo-todo-app"
+
+# Where the CA bundle is copied on the control node, for the ClusterSecretStore.
+vault_ca_fetch_path: "/opt/infra/.generated/vault-ca.crt"

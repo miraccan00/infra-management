@@ -1,0 +1,48 @@
+{{ .Chart.Name }} {{ .Chart.Version }} — release {{ .Release.Name }} in {{ .Release.Namespace }}
+
+  image        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+  replicas     {{ if .Values.autoscaling.enabled }}{{ .Values.autoscaling.minReplicas }}–{{ .Values.autoscaling.maxReplicas }} (HPA){{ else }}{{ .Values.replicaCount }}{{ end }}
+  postgresql   {{ .Values.postgresql.mode }}{{ if eq .Values.postgresql.mode "external" }} → {{ .Values.postgresql.external.host }}:{{ .Values.postgresql.external.port }}{{ end }}
+  redis        {{ .Values.redis.mode }}{{ if eq .Values.redis.mode "external" }} → {{ .Values.redis.external.host }}:{{ .Values.redis.external.port }}{{ end }}
+
+Watch the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "todo-app.fullname" . }}
+
+Reach it:
+{{- if .Values.httpRoute.enabled }}
+{{- range .Values.httpRoute.hostnames }}
+  http://{{ . }}/    (add "{{ $.Values.kindHostIP | default "192.168.56.11" }} {{ . }}" to your hosts file)
+{{- end }}
+
+  Served by Cilium's Gateway API Envoy running on the node host network —
+  no LoadBalancer involved. If it does not answer, check the route attached:
+
+    kubectl -n {{ .Release.Namespace }} get httproute {{ include "todo-app.fullname" . }} -o jsonpath='{.status.parents[0].conditions}'
+
+  "NotAllowedByListeners" means this namespace is missing the
+  gateway-access=true label the Gateway's allowedRoutes selector requires.
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "todo-app.fullname" . }} 8080:{{ .Values.service.port }}
+  http://localhost:8080/
+{{- end }}
+
+Verify it:
+
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+The list page shows whether the response came from Redis or PostgreSQL. First
+load says postgresql, a refresh says redis, and any write flips it back.
+
+Config-only rollout — a change to the ConfigMap alone still rolls the pods,
+because its sha256 is stamped onto the pod template:
+
+  scripts/demo-config-rollout.sh
+
+{{- if and (not .Values.externalSecrets.enabled) (not .Values.secrets.existingSecret) }}
+
+NOTE: this release generated its own Secret. Values are preserved across
+upgrades, but a real environment should set secrets.existingSecret and manage
+the contents with External Secrets or Sealed Secrets rather than letting the
+chart mint them.
+{{- end }}

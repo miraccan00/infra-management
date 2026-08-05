@@ -1,0 +1,13 @@
+.DS_Store
+.git/
+.gitignore
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.idea/
+.vscode/
+# Environment overlays are passed with -f, never packaged into the chart.
+values-dev.yaml
+values-prod.yaml

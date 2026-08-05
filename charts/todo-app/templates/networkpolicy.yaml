@@ -1,0 +1,99 @@
+{{- if and .Values.networkPolicy.enabled (eq .Values.networkPolicy.type "standard") }}
+{{/*
+Portable fallback for clusters NOT running Cilium.
+
+Under Cilium this policy is actively wrong — see the long explanation in
+ciliumnetworkpolicy.yaml. Cilium resolves cluster nodes to the `host` and
+`remote-node` identities, and an `ipBlock` rule matches neither, so the rule
+below silently drops the Gateway's traffic while looking permissive.
+
+On kindnet, Calico or any CNI with standard semantics, an ipBlock covering the
+node addresses is the only way to express "from the node", and this works.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "todo-app.fullname" . }}
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+spec:
+  # Applies to the web pods only. The in-cluster databases carry a different
+  # app.kubernetes.io/name (see todo-app.componentSelectorLabels), so they are
+  # not selected here and stay unrestricted.
+  podSelector:
+    matchLabels:
+      {{- include "todo-app.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+
+  ingress:
+    # Both sources of legitimate traffic to these pods originate in a NODE's
+    # network namespace, not in a pod:
+    #
+    #   1. Cilium's Gateway API Envoy, which runs in host-network mode
+    #      (gatewayAPI.hostNetwork.enabled=true) so that the cluster needs no
+    #      LoadBalancer. Its packets carry the node's address, not a pod IP.
+    #   2. kubelet liveness and readiness probes, which have always come from
+    #      the node.
+    #
+    # Neither can be expressed with a podSelector or a namespaceSelector —
+    # there is no pod on the other end to select. Standard NetworkPolicy has no
+    # vocabulary for "the node", so the only portable expression is an ipBlock.
+    #
+    # Set networkPolicy.type=cilium to say this precisely instead.
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.targetPort }}
+
+  egress:
+    # DNS. Forgetting this is the classic NetworkPolicy mistake: everything
+    # resolves by name, so a policy without it breaks every connection with a
+    # message that says nothing about NetworkPolicy.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    {{- if eq .Values.postgresql.mode "external" }}
+    # The database VM. An off-cluster address cannot be selected by pod or
+    # namespace, so it has to be named as a CIDR.
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.externalDatabaseCIDR }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.external.port }}
+        - protocol: TCP
+          port: {{ .Values.redis.external.port }}
+    {{- end }}
+
+    {{- if .Values.postgresql.inClusterEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "todo-app.componentSelectorLabels" (list . "postgresql") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+
+    {{- if .Values.redis.inClusterEnabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "todo-app.componentSelectorLabels" (list . "redis") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+    {{- end }}
+{{- end }}

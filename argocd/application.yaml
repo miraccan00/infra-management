@@ -1,0 +1,84 @@
+# ArgoCD Application for the todo app.
+#
+# This is what replaced the push-based deploy job. Previously CI had to reach
+# the cluster to run `helm upgrade`, which meant either a self-hosted runner on
+# the control VM or a cluster with a public API endpoint. Neither is good:
+# the first is a machine that executes workflow code, the second widens the
+# attack surface of the cluster so a build system can talk to it.
+#
+# With ArgoCD the direction reverses. Nothing outside the cluster needs
+# credentials to it; ArgoCD runs inside and pulls. CI's only job is to open a
+# pull request that changes image.tag in Git. Merging it is the deploy.
+#
+# It also makes drift visible: anyone who edits a live resource by hand shows up
+# as OutOfSync, and selfHeal puts it back.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: todo-app
+  namespace: argocd
+  finalizers:
+    # Deleting the Application removes the resources it created. Without this
+    # finalizer the workloads are orphaned and keep running unmanaged.
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/miraccan00/infra-management.git
+    targetRevision: main
+    path: charts/todo-app
+    helm:
+      releaseName: todo
+      valueFiles:
+        - values-prod.yaml
+      # No secret values here, and none needed: External Secrets pulls them
+      # from Vault at runtime. This is the payoff — the whole desired state of
+      # production is a public Git repository that contains no credentials.
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: todo
+
+  syncPolicy:
+    # The Gateway's allowedRoutes selector only accepts HTTPRoutes from
+    # namespaces carrying this label. `CreateNamespace=true` alone would make a
+    # bare namespace and the route would be silently rejected — the Gateway
+    # would report it as NotAllowedByListeners and nothing would serve.
+    managedNamespaceMetadata:
+      labels:
+        gateway-access: "true"
+
+    automated:
+      # Delete resources removed from Git rather than leaving them behind.
+      prune: true
+      # Revert manual edits to live resources.
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ApplyOutOfSyncOnly=true
+      # Without this, ArgoCD replaces the Secret that External Secrets manages
+      # and the two fight in a loop. See ignoreDifferences below as well.
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+
+  ignoreDifferences:
+    # The application's Secret is created and refreshed by External Secrets from
+    # Vault. ArgoCD must not treat it as drift — it is not in Git, and it never
+    # will be, which is the point of using Vault.
+    - group: ""
+      kind: Secret
+      name: todo-todo-app
+      jsonPointers:
+        - /data
+        - /metadata/labels
+        - /metadata/annotations
+        - /type
+
+  revisionHistoryLimit: 10

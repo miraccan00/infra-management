@@ -1,0 +1,35 @@
+{{ ansible_managed | comment }}
+# Client authentication. Rendered by roles/postgresql.
+#
+# Rules are evaluated top to bottom and the FIRST match wins — including when it
+# rejects. Order here is deliberate: local administration, then the application
+# from the lab subnet, then an explicit deny.
+
+# TYPE  DATABASE        USER            ADDRESS                 METHOD
+
+# Local Unix socket. peer maps the OS user to the database role, so the postgres
+# system account administers without a password and nothing else can.
+local   all             postgres                                peer
+local   all             all                                     peer
+
+# Loopback TCP, for tools that will not use the socket.
+host    all             all             127.0.0.1/32            {{ postgresql_auth_method }}
+host    all             all             ::1/128                 {{ postgresql_auth_method }}
+
+# The application, from the lab subnet only.
+#
+# This is scoped to {{ postgresql_allowed_cidr }} rather than 0.0.0.0/0 on
+# purpose. Pods in the kind cluster reach this server SNATed behind the kind
+# host's address on this subnet, so the subnet rule is sufficient and nothing
+# broader is needed. Combined with the ufw rule in harden.yml, the database is
+# unreachable from anywhere else even if a password leaked.
+host    {{ postgresql_app_database }}   {{ postgresql_app_user }}   {{ postgresql_allowed_cidr }}   {{ postgresql_auth_method }}
+
+# Replication is not configured, but leaving the slot documented means enabling
+# a standby later is a one-line change rather than an archaeology exercise.
+# host  replication     replicator      {{ postgresql_allowed_cidr }}   {{ postgresql_auth_method }}
+
+# Anything not matched above is refused. Without this line the default is still
+# to reject, but stating it makes the intent explicit to the next reader.
+host    all             all             0.0.0.0/0               reject
+host    all             all             ::/0                    reject

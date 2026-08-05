@@ -1,0 +1,30 @@
+---
+profile: moderate
+
+exclude_paths:
+  - .vagrant/
+  - .github/
+  - charts/
+  - .render/
+  - .generated/
+
+skip_list:
+  # The lab is Ubuntu-only and pinned to specific major versions of PostgreSQL,
+  # Redis and Docker via the PGDG/Docker repositories. `state: present` with a
+  # pinned repository is the version control here; adding =version strings to
+  # every apt task would break on the first upstream patch release.
+  - package-latest
+
+  # Handlers here restart services after a template change, which is the
+  # intended and idempotent behaviour.
+  - no-handler
+
+warn_list:
+  - experimental
+  - yaml[line-length]
+
+enable_list:
+  - args
+  - empty-string-compare
+  - no-log-password
+  - no-same-owner

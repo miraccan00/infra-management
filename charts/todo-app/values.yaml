@@ -1,0 +1,384 @@
+# Default values for todo-app.
+#
+# These defaults describe the lab: an external PostgreSQL and Redis on the
+# database VM, two replicas spread across the two kind workers. Override with
+# values-dev.yaml (everything in-cluster, one replica) or values-prod.yaml.
+
+# ---------------------------------------------------------------------------
+# Image
+# ---------------------------------------------------------------------------
+image:
+  repository: ghcr.io/miraccan00/helloworldapp
+  # Bumped automatically by the promote job in the application repository's CI.
+  # No semantic versioning: this is either sha-<short> or an operator-chosen tag.
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ---------------------------------------------------------------------------
+# Deployment
+# ---------------------------------------------------------------------------
+replicaCount: 2
+
+# maxUnavailable: 0 keeps capacity constant through a rollout — a new pod must
+# be Ready before an old one is removed. maxSurge: 1 bounds the extra capacity
+# that costs.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
+# Kubernetes sends SIGTERM and removes the pod from endpoints at the same
+# moment, so in-flight requests can arrive after termination begins. Sleeping
+# briefly first lets endpoint propagation finish before gunicorn stops
+# accepting. 40s of grace covers that sleep plus the 30s graceful-timeout.
+terminationGracePeriodSeconds: 40
+preStopSleepSeconds: 5
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    # No CPU limit on purpose. A CPU limit throttles the process at the quota
+    # even when the node is idle, which shows up as latency spikes under exactly
+    # the load you least want them. The request guarantees a share; the limit
+    # only adds throttling. Memory IS limited, because memory is incompressible
+    # and an unbounded leak takes the node down with it.
+    memory: 512Mi
+
+# ---------------------------------------------------------------------------
+# Scheduling
+# ---------------------------------------------------------------------------
+# Two replicas on the same node is one node failure away from a full outage,
+# so replicas are spread across nodes.
+#
+# `preferred`, NOT `required`, and the reason is the rolling update rather than
+# steady state. With replicaCount equal to the number of schedulable nodes,
+# maxUnavailable: 0 and maxSurge: 1, an upgrade must create a third pod before
+# retiring either old one. Under a required rule that pod matches the two
+# already-placed replicas and has nowhere to go:
+#
+#     0/3 nodes are available: 1 node(s) had untolerated taint ...,
+#     2 node(s) didn't match pod anti-affinity rules
+#
+# The rollout then hangs until the Helm timeout — on every single deploy. This
+# is not hypothetical; it is what this chart did before the setting changed.
+#
+# preferred with weight 100 gives the same placement whenever it is achievable,
+# and degrades to a brief co-location during a rollout instead of a deadlock.
+# Use `required` only when replicas < nodes, so surge capacity exists.
+#
+# Worth knowing before choosing `required`: the rule is enforced SYMMETRICALLY.
+# The scheduler rejects a new pod if an ALREADY-RUNNING pod's required
+# anti-affinity would be violated — reported as "didn't satisfy existing pods
+# anti-affinity rules". So flipping this value from required to preferred does
+# not unstick an already-stuck rollout: the old pods still carry the old rule.
+# Recovering needs a manual `kubectl delete pod` or a scale-down first. Getting
+# this wrong is a deploy that cannot proceed and cannot roll back on its own.
+podAntiAffinity:
+  enabled: true
+  type: preferred
+  topologyKey: kubernetes.io/hostname
+
+topologySpreadConstraints:
+  enabled: true
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# ---------------------------------------------------------------------------
+# Probes
+# ---------------------------------------------------------------------------
+# /healthz checks nothing but the process. /readyz checks PostgreSQL and Redis.
+# The split is deliberate: if liveness consulted the database, a brief outage
+# would restart every healthy pod at once and turn a blip into an incident.
+probes:
+  # kubelet dials the pod directly, so without an explicit header the Host is
+  # the pod IP — which can never be listed in DJANGO_ALLOWED_HOSTS, because it
+  # is assigned per pod and changes on every reschedule. Django answers 400
+  # DisallowedHost, readiness never passes, and the pod crash-loops while
+  # gunicorn is in fact serving perfectly well.
+  #
+  # Sending a name that is already allowed fixes the probes without widening
+  # ALLOWED_HOSTS to "*" — the prod profile scopes it on purpose, and loosening
+  # it to make a health check pass would trade a real control for a cosmetic
+  # convenience. Set to "" to fall back to the pod IP.
+  hostHeader: "todo.local"
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    # Three consecutive failures before traffic is withdrawn, so a single slow
+    # query does not flap the pod out of the Service.
+    failureThreshold: 3
+    successThreshold: 1
+  startup:
+    # Allows up to 60s (12 x 5s) to start before liveness begins. Without a
+    # startup probe, a slow first boot gets killed by liveness in a loop.
+    path: /healthz
+    periodSeconds: 5
+    failureThreshold: 12
+
+# ---------------------------------------------------------------------------
+# Security
+# ---------------------------------------------------------------------------
+# UID 10001 matches the `app` user created in the Dockerfile. The two must agree
+# or the container cannot read its own files.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  # The application writes nothing to disk at runtime: static files were baked
+  # in at build time and everything else goes to PostgreSQL, Redis or stdout.
+  # /tmp is provided as an emptyDir for anything that needs scratch space.
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  capabilities:
+    drop: [ALL]
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # The application never calls the Kubernetes API, so it has no use for a
+  # mounted token — and a token that is not mounted cannot be stolen.
+  automountServiceAccountToken: false
+
+# ---------------------------------------------------------------------------
+# Service and ingress
+# ---------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8000
+  annotations: {}
+
+# Gateway API, not Ingress.
+#
+# The listener, its port and its TLS configuration belong to the Gateway that
+# the cluster operator owns (k8s/gateway.yaml). This chart only declares which
+# hostnames and paths route to its own Service, which is the separation Gateway
+# API exists to provide.
+#
+# Cilium serves the Gateway with Envoy in host-network mode, so there is no
+# LoadBalancer, no MetalLB and no LB-IPAM anywhere in this lab.
+httpRoute:
+  enabled: true
+  parentRef:
+    name: todo-gateway
+    namespace: gateway
+    sectionName: http
+  hostnames:
+    - todo.local
+  timeouts:
+    # Above the application's own gunicorn --timeout of 60s, so the app's
+    # timeout fires first and produces the diagnosable error.
+    request: 65s
+    backendRequest: 65s
+
+# ---------------------------------------------------------------------------
+# Autoscaling and disruption
+# ---------------------------------------------------------------------------
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 75
+  targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: true
+  # minAvailable rather than maxUnavailable: with two replicas this keeps one
+  # serving through a voluntary disruption such as a node drain.
+  minAvailable: 1
+
+# ---------------------------------------------------------------------------
+# Application configuration (non-secret)
+# ---------------------------------------------------------------------------
+# Everything here lands in a ConfigMap whose sha256 is stamped onto the pod
+# template. Changing any of it triggers a rollout — see templates/deployment.yaml.
+config:
+  environmentName: "lab"
+  pageTitle: "Todo"
+  debug: "false"
+  logLevel: "INFO"
+  allowedHosts: "todo.local,localhost,127.0.0.1"
+  csrfTrustedOrigins: "http://todo.local"
+  todoCacheTtl: "300"
+  sslRedirect: "false"       # the lab terminates plain HTTP at the ingress
+  sessionCookieSecure: "false"
+  csrfCookieSecure: "false"
+  hstsSeconds: "0"
+  gunicornWorkers: "3"
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+# Fallback only. Used when externalSecrets.enabled is false and no
+# existingSecret is given: the chart generates values on first install and
+# preserves them across upgrades, because rotating SECRET_KEY on every upgrade
+# would sign out every user. Acceptable for CI and throwaway clusters.
+#
+# Production uses externalSecrets below instead.
+secrets:
+  existingSecret: ""
+  secretKey: ""
+  databasePassword: ""
+  redisPassword: ""
+
+# ---------------------------------------------------------------------------
+# External Secrets (HashiCorp Vault)
+# ---------------------------------------------------------------------------
+# When enabled, the chart stops rendering a Secret entirely and declares an
+# ExternalSecret instead. External Secrets Operator authenticates to Vault with
+# the pod's own ServiceAccount token and writes the resulting Kubernetes Secret.
+#
+# The Deployment does not change: it still reads POSTGRES_PASSWORD from a Secret
+# named after the release. Only the producer of that Secret moved.
+#
+# Consequence: the entire desired state of production — this repository — is
+# free of credentials, which is what makes storing it in Git and letting ArgoCD
+# reconcile from it safe.
+externalSecrets:
+  enabled: false
+
+  # How often ESO re-reads Vault. A rotation propagates within this window;
+  # Reloader then restarts the pods so they pick it up.
+  refreshInterval: 1h
+
+  # Created by scripts/install-addons.sh, cluster-scoped so any namespace can
+  # reference it without duplicating the Vault address and CA bundle.
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+
+  # KV v2 path, WITHOUT the /data/ segment — ESO inserts that itself.
+  # Written by scripts/vault-configure.sh.
+  remotePath: todo-app/production
+
+  # Which Vault properties become which keys in the Kubernetes Secret. The
+  # secretKey names must match what deployment.yaml reads.
+  keys:
+    - secretKey: DJANGO_SECRET_KEY
+      property: DJANGO_SECRET_KEY
+    - secretKey: POSTGRES_PASSWORD
+      property: POSTGRES_PASSWORD
+    - secretKey: REDIS_PASSWORD
+      property: REDIS_PASSWORD
+
+# ---------------------------------------------------------------------------
+# PostgreSQL
+# ---------------------------------------------------------------------------
+# mode: external    -> the Ansible-provisioned VM, reached via a Service and
+#                      EndpointSlice the chart creates
+# mode: in-cluster  -> the Bitnami subchart
+#
+# Either way the application connects to the same in-cluster Service name and
+# has no idea which it is talking to.
+postgresql:
+  mode: external
+  inClusterEnabled: false
+
+  # Used in both modes. In external mode these describe the VM; in in-cluster
+  # mode they initialise the StatefulSet. One source of truth either way.
+  external:
+    host: "192.168.56.12"
+    port: 5432
+    database: "todoapp"
+    username: "todoapp"
+
+  # Used only when inClusterEnabled is true.
+  inCluster:
+    image: postgres:16-alpine
+    persistence:
+      enabled: true
+      size: 2Gi
+      storageClass: ""
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 512Mi}
+
+# ---------------------------------------------------------------------------
+# Redis
+# ---------------------------------------------------------------------------
+redis:
+  mode: external
+  inClusterEnabled: false
+
+  external:
+    host: "192.168.56.12"
+    port: 6379
+    database: 0
+
+  # Used only when inClusterEnabled is true.
+  inCluster:
+    image: redis:7-alpine
+    # allkeys-lru, matching the Ansible role on the database VM: this data is
+    # a rebuildable cache plus sessions, so evicting beats refusing writes.
+    maxmemory: 256mb
+    persistence:
+      enabled: true
+      size: 1Gi
+      storageClass: ""
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 256Mi}
+
+# ---------------------------------------------------------------------------
+# Migrations
+# ---------------------------------------------------------------------------
+# Run once as a pre-install/pre-upgrade hook, never in the application
+# entrypoint. Several replicas starting at once would otherwise race to migrate
+# the same database.
+migrations:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+
+# ---------------------------------------------------------------------------
+# NetworkPolicy
+# ---------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+
+  # cilium   -> CiliumNetworkPolicy, using fromEntities to name the cluster's
+  #             own nodes. REQUIRED on Cilium: a standard NetworkPolicy cannot
+  #             express "from a node", because Cilium's ipBlock rules only match
+  #             addresses outside the cluster. Getting this wrong presents as a
+  #             503 from the Gateway while every pod reports Ready.
+  # standard  -> plain NetworkPolicy, for a cluster running a different CNI.
+  type: cilium
+
+  # Egress to the database and Vault VMs. Off-cluster addresses have the
+  # `world` identity, so here a CIDR genuinely is the right tool.
+  externalDatabaseCIDR: "192.168.56.0/24"
+
+podAnnotations: {}
+podLabels: {}

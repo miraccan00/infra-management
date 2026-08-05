@@ -1,0 +1,8 @@
+{{ ansible_managed | comment }}
+# Sourced from /etc/profile.d so `vault` works without repeating these flags.
+# Nothing secret here: an address and a public CA certificate.
+
+export VAULT_ADDR="https://{{ vault_host_ip }}:{{ vault_port }}"
+{% if vault_tls_enabled %}
+export VAULT_CACERT="{{ vault_tls_dir }}/vault-ca.crt"
+{% endif %}

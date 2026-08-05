@@ -1,0 +1,11 @@
+---
+- name: Restart postgresql
+  ansible.builtin.systemd:
+    name: "{{ postgresql_service }}"
+    state: restarted
+    daemon_reload: true
+
+- name: Reload postgresql
+  ansible.builtin.systemd:
+    name: "{{ postgresql_service }}"
+    state: reloaded

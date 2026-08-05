@@ -1,0 +1,46 @@
+---
+# PostgreSQL and Redis settings for the database node.
+#
+# Secrets are NOT here. They live in group_vars/db/vault.yml, encrypted with
+# Ansible Vault. See vault.yml.example for the expected keys.
+
+postgresql_version: 16
+postgresql_port: 5432
+
+# Only the lab subnet may connect. Not 0.0.0.0/0 — the whole point of putting
+# the database on its own host is that its exposure is deliberate and narrow.
+postgresql_allowed_cidr: "{{ lab_network_cidr }}"
+
+# Sized for a 2 GB VM. shared_buffers at ~25% of RAM and effective_cache_size at
+# ~50-75% is the standard starting point; both would be recalculated against
+# real hardware rather than copied forward.
+postgresql_shared_buffers: "512MB"
+postgresql_effective_cache_size: "1536MB"
+postgresql_maintenance_work_mem: "128MB"
+postgresql_work_mem: "8MB"
+postgresql_max_connections: 100
+
+# Anything slower than this is logged with its statement. 200ms is aggressive
+# enough to be useful in a lab and quiet enough not to log everything.
+postgresql_log_min_duration_statement: 200
+
+postgresql_backup_enabled: true
+postgresql_backup_dir: "/var/backups/postgresql"
+postgresql_backup_retention_days: 7
+postgresql_backup_hour: 2
+
+redis_version: 7
+redis_port: 6379
+redis_bind_ip: "0.0.0.0"
+redis_allowed_cidr: "{{ lab_network_cidr }}"
+
+# The app uses Redis for sessions and a rebuildable cache. allkeys-lru is
+# correct for that: under memory pressure, evicting is right and refusing writes
+# would take the site down. Data here is never the source of truth.
+redis_maxmemory: "512mb"
+redis_maxmemory_policy: "allkeys-lru"
+
+# Sessions would be lost on restart without persistence, logging users out.
+# appendonly with everysec bounds that to one second of loss.
+redis_appendonly: true
+redis_appendfsync: "everysec"

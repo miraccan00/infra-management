@@ -1,0 +1,74 @@
+{{ ansible_managed | comment }}
+# Rendered by roles/redis. Edit the role, not this file.
+
+# --- network ----------------------------------------------------------------
+bind {{ redis_bind_ip }}
+port {{ redis_port }}
+tcp-backlog 511
+timeout {{ redis_timeout }}
+tcp-keepalive {{ redis_tcp_keepalive }}
+
+# Binding beyond loopback, so protected-mode is off and a password plus the ufw
+# rule scoped to {{ redis_allowed_cidr }} carry the access control instead.
+protected-mode no
+requirepass {{ redis_resolved_password }}
+
+# Commands that are trivial to fire by accident and expensive to recover from.
+# The cache can be rebuilt, but a stray FLUSHALL also drops every session.
+rename-command FLUSHALL ""
+rename-command FLUSHDB ""
+rename-command CONFIG ""
+
+# --- general ----------------------------------------------------------------
+daemonize no
+supervised systemd
+pidfile /var/run/redis/redis-server.pid
+loglevel notice
+logfile /var/log/redis/redis-server.log
+databases {{ redis_databases }}
+
+# --- memory -----------------------------------------------------------------
+maxmemory {{ redis_maxmemory }}
+
+# allkeys-lru, not noeviction. Under memory pressure this data should be
+# discarded, not preserved at the cost of refusing writes: the cache rebuilds
+# itself from PostgreSQL and a lost session costs one login. noeviction here
+# would turn a full Redis into an outage.
+maxmemory-policy {{ redis_maxmemory_policy }}
+maxmemory-samples 5
+
+# --- persistence ------------------------------------------------------------
+{% if redis_appendonly %}
+# Sessions live here, so a restart with no persistence logs everyone out.
+# everysec bounds worst-case loss to one second, at a fraction of the cost of
+# fsync-always.
+appendonly yes
+appendfilename "appendonly.aof"
+appendfsync {{ redis_appendfsync }}
+no-appendfsync-on-rewrite no
+auto-aof-rewrite-percentage 100
+auto-aof-rewrite-min-size 64mb
+aof-use-rdb-preamble yes
+{% else %}
+appendonly no
+{% endif %}
+
+# RDB snapshots as a second line: the AOF handles recent writes, these give a
+# compact restore point.
+save 900 1
+save 300 10
+save 60 10000
+stop-writes-on-bgsave-error no
+rdbcompression yes
+rdbchecksum yes
+dbfilename dump.rdb
+dir {{ redis_data_dir }}
+
+# --- slow log ---------------------------------------------------------------
+# Redis is single-threaded, so a slow command blocks every other client. 10ms is
+# already worth investigating.
+slowlog-log-slower-than 10000
+slowlog-max-len 128
+
+# --- clients ----------------------------------------------------------------
+maxclients 1000

@@ -1,0 +1,88 @@
+---
+# Create the database and the application role.
+#
+# All of this runs as the postgres system user over the local socket, which is
+# why no superuser password is needed anywhere in this file.
+
+- name: Create the application database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_db:
+    name: "{{ postgresql_app_database }}"
+    encoding: UTF-8
+    lc_collate: C.UTF-8
+    lc_ctype: C.UTF-8
+    template: template0
+    state: present
+
+- name: Create the application role
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    db: "{{ postgresql_app_database }}"
+    name: "{{ postgresql_app_user }}"
+    password: "{{ postgresql_resolved_app_password }}"
+    # Explicitly not a superuser and cannot create databases or roles. The
+    # application needs to read and write its own tables and nothing else; if it
+    # is ever compromised, that boundary is what limits the damage.
+    role_attr_flags: NOSUPERUSER,NOCREATEDB,NOCREATEROLE,LOGIN
+    state: present
+  no_log: true
+
+- name: Grant connect on the database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    db: "{{ postgresql_app_database }}"
+    role: "{{ postgresql_app_user }}"
+    type: database
+    privs: CONNECT
+    state: present
+
+- name: Make the application role own the public schema
+  # Django migrations create and alter tables. Owning the schema is the least
+  # privilege that permits that, and is narrower than granting CREATE to PUBLIC.
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_query:
+    db: "{{ postgresql_app_database }}"
+    query: "ALTER SCHEMA public OWNER TO {{ postgresql_app_user }}"
+
+- name: Revoke the default public CREATE grant
+  # PostgreSQL 15+ already does this, but stating it means the role behaves
+  # identically if it is ever pointed at an older major version.
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_query:
+    db: "{{ postgresql_app_database }}"
+    query: "REVOKE CREATE ON SCHEMA public FROM PUBLIC"
+
+- name: Enable extensions used by the application
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_ext:
+    db: "{{ postgresql_app_database }}"
+    name: "{{ item }}"
+    state: present
+  loop:
+    - pg_stat_statements   # query-level timing, needed to find slow statements
+    - pg_trgm              # trigram indexes, for the admin search fields
+
+- name: Verify the application role can actually connect over TCP
+  # The whole point of this role is a database the cluster can reach. Asserting
+  # it here means a pg_hba or listen_addresses mistake fails the playbook rather
+  # than surfacing later as a CrashLoopBackOff with an opaque message.
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_query:
+    # db_host_ip, not ansible_default_ipv4.address. The default route on these
+    # VMs leaves via the NAT interface, so that fact is 10.0.2.15 — which is not
+    # in postgresql_allowed_cidr and so matches the final `reject` line in
+    # pg_hba. The check would fail on a correctly configured server.
+    login_host: "{{ db_host_ip }}"
+    login_user: "{{ postgresql_app_user }}"
+    login_password: "{{ postgresql_resolved_app_password }}"
+    db: "{{ postgresql_app_database }}"
+    query: "SELECT 1"
+  no_log: true
+  changed_when: false

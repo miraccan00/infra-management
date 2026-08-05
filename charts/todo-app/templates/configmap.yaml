@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "todo-app.fullname" . }}
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+data:
+  # Non-secret configuration only. Passwords and the Django SECRET_KEY live in
+  # the Secret, which is checksummed separately.
+  #
+  # Every key below is part of the sha256 stamped onto the pod template in
+  # deployment.yaml, so changing any single one of them causes a rollout.
+
+  DJANGO_SETTINGS_MODULE: "core.settings.prod"
+  DJANGO_DEBUG: {{ .Values.config.debug | quote }}
+  DJANGO_ALLOWED_HOSTS: {{ .Values.config.allowedHosts | quote }}
+  DJANGO_CSRF_TRUSTED_ORIGINS: {{ .Values.config.csrfTrustedOrigins | quote }}
+  DJANGO_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+
+  ENVIRONMENT_NAME: {{ .Values.config.environmentName | quote }}
+  PAGE_TITLE: {{ .Values.config.pageTitle | quote }}
+  TODO_CACHE_TTL: {{ .Values.config.todoCacheTtl | quote }}
+
+  # TLS terminates at the ingress. In the lab that is plain HTTP, so the
+  # redirect and Secure-cookie flags are off; a real deployment with
+  # cert-manager sets all three to "true".
+  DJANGO_SECURE_SSL_REDIRECT: {{ .Values.config.sslRedirect | quote }}
+  DJANGO_SESSION_COOKIE_SECURE: {{ .Values.config.sessionCookieSecure | quote }}
+  DJANGO_CSRF_COOKIE_SECURE: {{ .Values.config.csrfCookieSecure | quote }}
+  DJANGO_SECURE_HSTS_SECONDS: {{ .Values.config.hstsSeconds | quote }}
+
+  # Non-sensitive connection details. The password arrives separately from the
+  # Secret and is assembled into DATABASE_URL by the entrypoint environment.
+  POSTGRES_HOST: {{ include "todo-app.postgresqlHost" . | quote }}
+  POSTGRES_PORT: {{ include "todo-app.postgresqlPort" . | quote }}
+  POSTGRES_DB: {{ include "todo-app.postgresqlDatabase" . | quote }}
+  POSTGRES_USER: {{ include "todo-app.postgresqlUser" . | quote }}
+
+  REDIS_HOST: {{ include "todo-app.redisHost" . | quote }}
+  REDIS_PORT: {{ include "todo-app.redisPort" . | quote }}
+  REDIS_DB: {{ .Values.redis.external.database | quote }}
+
+  GUNICORN_WORKERS: {{ .Values.config.gunicornWorkers | quote }}
+
+  # Migrations run as a Helm hook Job, never from a replica's entrypoint.
+  RUN_MIGRATIONS: "0"
+  WAIT_FOR_DB: "1"

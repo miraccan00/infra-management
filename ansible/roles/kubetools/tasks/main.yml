@@ -1,0 +1,84 @@
+---
+# kubectl and helm on the control node, plus a kubeconfig pointing at the kind
+# cluster. This is the machine an operator (or the self-hosted CD runner) works
+# from; nothing is ever applied from a laptop.
+
+- name: Install kubectl
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/{{ lab_arch }}/kubectl"
+    dest: /usr/local/bin/kubectl
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Download Helm
+  ansible.builtin.get_url:
+    url: "https://get.helm.sh/helm-{{ helm_version }}-linux-{{ lab_arch }}.tar.gz"
+    dest: /tmp/helm.tar.gz
+    mode: "0644"
+
+- name: Unpack Helm
+  ansible.builtin.unarchive:
+    src: /tmp/helm.tar.gz
+    dest: /tmp
+    remote_src: true
+    creates: "/tmp/linux-{{ lab_arch }}/helm"
+
+- name: Install Helm
+  ansible.builtin.copy:
+    src: "/tmp/linux-{{ lab_arch }}/helm"
+    dest: /usr/local/bin/helm
+    remote_src: true
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Install kubectx and kubens
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/ahmetb/kubectx/master/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    mode: "0755"
+  loop: [kubectx, kubens]
+  failed_when: false
+
+- name: Ensure the kube directory exists
+  ansible.builtin.file:
+    path: /home/vagrant/.kube
+    state: directory
+    owner: vagrant
+    group: vagrant
+    mode: "0700"
+
+- name: Install the kubeconfig fetched from the kind host
+  ansible.builtin.copy:
+    src: /opt/infra/.generated/kubeconfig
+    dest: /home/vagrant/.kube/config
+    remote_src: true
+    owner: vagrant
+    group: vagrant
+    mode: "0600"
+
+# No Helm repositories are configured on purpose. The todo-app chart has no
+# dependencies — its optional in-cluster PostgreSQL and Redis are templates in
+# the chart itself — so deployment never needs an external chart repository to
+# be reachable.
+
+- name: Verify the control node can reach the cluster
+  ansible.builtin.command:
+    cmd: kubectl get nodes --no-headers
+  become: true
+  become_user: vagrant
+  environment:
+    KUBECONFIG: /home/vagrant/.kube/config
+  register: kubetools_nodes
+  changed_when: false
+
+- name: Assert every node is Ready
+  ansible.builtin.assert:
+    that:
+      - kubetools_nodes.stdout_lines | length == 3
+      - kubetools_nodes.stdout_lines | select('search', ' Ready ') | list | length == 3
+    fail_msg: >-
+      Expected three Ready nodes, got:
+      {{ kubetools_nodes.stdout_lines }}
+    success_msg: "Control node can reach all three cluster nodes."

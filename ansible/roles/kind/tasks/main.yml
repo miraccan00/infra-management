@@ -1,0 +1,375 @@
+---
+# Create the kind cluster and give it a network.
+#
+# ────────────────────────────────────────────────────────────────────────────
+# ORDER MATTERS HERE, and getting it wrong looks like a broken cluster rather
+# than a sequencing mistake:
+#
+#   1. create the cluster WITHOUT --wait
+#        kindnet is disabled, so no node can reach Ready and `--wait` would
+#        simply time out after five minutes.
+#   2. install the Gateway API CRDs
+#        Cilium only starts its Gateway controller if the CRDs already exist.
+#   3. install Cilium
+#        this is what makes the nodes Ready.
+#   4. only now wait for Ready.
+# ────────────────────────────────────────────────────────────────────────────
+
+- name: Install kind
+  ansible.builtin.get_url:
+    url: "https://kind.sigs.k8s.io/dl/{{ kind_version }}/kind-linux-{{ lab_arch }}"
+    dest: /usr/local/bin/kind
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Install kubectl
+  ansible.builtin.get_url:
+    url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/{{ lab_arch }}/kubectl"
+    dest: /usr/local/bin/kubectl
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Download Helm
+  # Needed on this host, not just on the control node: Cilium has to be
+  # installed before the cluster is usable, and that happens from here.
+  ansible.builtin.get_url:
+    url: "https://get.helm.sh/helm-{{ helm_version }}-linux-{{ lab_arch }}.tar.gz"
+    dest: /tmp/helm.tar.gz
+    mode: "0644"
+
+- name: Unpack Helm
+  ansible.builtin.unarchive:
+    src: /tmp/helm.tar.gz
+    dest: /tmp
+    remote_src: true
+    creates: "/tmp/linux-{{ lab_arch }}/helm"
+
+- name: Install Helm
+  ansible.builtin.copy:
+    src: "/tmp/linux-{{ lab_arch }}/helm"
+    dest: /usr/local/bin/helm
+    remote_src: true
+    mode: "0755"
+    owner: root
+    group: root
+
+- name: Copy the cluster configuration
+  ansible.builtin.copy:
+    src: "{{ kind_config_src }}"
+    dest: "{{ kind_config_dest }}"
+    remote_src: false
+    owner: vagrant
+    group: vagrant
+    mode: "0644"
+
+- name: List existing clusters
+  ansible.builtin.command:
+    cmd: kind get clusters
+  become: true
+  become_user: vagrant
+  register: kind_existing
+  changed_when: false
+  failed_when: false
+
+- name: Create the cluster
+  # No --wait. See the note at the top of this file.
+  ansible.builtin.command:
+    cmd: >-
+      kind create cluster
+      --name {{ kind_cluster_name }}
+      --config {{ kind_config_dest }}
+  become: true
+  become_user: vagrant
+  when: kind_cluster_name not in (kind_existing.stdout_lines | default([]))
+  register: kind_created
+  changed_when: kind_created.rc == 0
+
+- name: Ensure the kube directory exists
+  ansible.builtin.file:
+    path: /home/vagrant/.kube
+    state: directory
+    owner: vagrant
+    group: vagrant
+    mode: "0700"
+
+- name: Export a kubeconfig reachable from other hosts
+  # kind writes back whatever networking.apiServerAddress says — 0.0.0.0 in
+  # kind/kind-cluster.yaml, because the API server binds every interface so the
+  # control node can reach it. As a *connect* address 0.0.0.0 is meaningless,
+  # so the file has to be rewritten to the lab address before anyone else uses
+  # it.
+  #
+  # The pattern matches any host:port rather than a specific address. Pinning it
+  # to 127.0.0.1 was silently a no-op: kind never wrote that address, so the
+  # substitution matched nothing and the unusable kubeconfig was copied onward
+  # verbatim. Matching the whole server value cannot drift out of agreement with
+  # the cluster config that way.
+  #
+  # kind_host_ip, not ansible_default_ipv4.address: these VMs route their
+  # default out of the NAT interface, so that fact resolves to 10.0.2.15 — an
+  # address private to this VM's NAT and unreachable from control.
+  ansible.builtin.shell:
+    cmd: >-
+      kind get kubeconfig --name {{ kind_cluster_name }}
+      | sed -E 's#server: https://[^[:space:]]+#server: https://{{ kind_host_ip }}:6443#'
+      > {{ kind_kubeconfig }}
+  become: true
+  become_user: vagrant
+  changed_when: true
+
+- name: Secure the kubeconfig
+  ansible.builtin.file:
+    path: "{{ kind_kubeconfig }}"
+    owner: vagrant
+    group: vagrant
+    mode: "0600"
+
+# ---------------------------------------------------------------------------
+# Gateway API CRDs — before Cilium
+# ---------------------------------------------------------------------------
+
+- name: Install the Gateway API CRDs (standard channel)
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig {{ kind_kubeconfig }} apply -f {{ kind_gateway_api_crd_url }}
+  become: true
+  become_user: vagrant
+  register: kind_gwapi
+  changed_when: "'created' in kind_gwapi.stdout or 'configured' in kind_gwapi.stdout"
+
+- name: Install the experimental TLSRoute CRD
+  # Not optional, and not in the standard channel.
+  #
+  # Cilium's Gateway controller watches TLSRoute unconditionally. Without this
+  # CRD every reconcile fails with:
+  #
+  #   Unable to list TLSRoutes ... no kind is registered for the type
+  #   v1alpha2.TLSRouteList in scheme
+  #
+  # and the Gateway sits at Programmed=Unknown / "Waiting for controller"
+  # forever. Nothing in the Gateway's own status hints at a missing CRD; the
+  # only evidence is in the cilium-operator log.
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig {{ kind_kubeconfig }} apply -f {{ kind_gateway_api_tlsroute_crd_url }}
+  become: true
+  become_user: vagrant
+  register: kind_tlsroute
+  changed_when: "'created' in kind_tlsroute.stdout or 'configured' in kind_tlsroute.stdout"
+
+# ---------------------------------------------------------------------------
+# Cilium
+# ---------------------------------------------------------------------------
+
+- name: Check that the control-plane container is running
+  # With kubeProxyMode: none there is no kube-proxy, so the in-cluster
+  # `kubernetes` Service does not resolve — and Cilium is the very thing that
+  # would make it resolve. It therefore needs the API server's real address.
+  #
+  # Cilium is given the container's NAME, not its IP address. Docker's embedded
+  # DNS on the `kind` network resolves that name from inside every node, and the
+  # name is what survives a host reboot. Docker reassigns addresses on the kind
+  # network in container start order, so the control plane can come back on a
+  # different one — it moved from .3 to .4 on the first restart of this lab.
+  # An address baked into the DaemonSet then points at a worker: cilium-operator
+  # CrashLoops on "connection refused", no CNI comes up, and every pod in the
+  # cluster goes to Unknown while the nodes themselves stay Ready. That split is
+  # the tell, and it happens because kind avoids the trap the same way — each
+  # node's kubelet.conf reads `server: https://<cluster>-control-plane:6443`.
+  #
+  # Two things make the name safe here: kind puts it in the API server
+  # certificate's SANs, and the Cilium pods run hostNetwork: true with
+  # dnsPolicy: ClusterFirst — which Kubernetes downgrades to Default for
+  # host-network pods, so they read the node's resolv.conf (Docker's embedded
+  # DNS) and never depend on CoreDNS. No chicken-and-egg.
+  ansible.builtin.command:
+    cmd: >-
+      docker inspect {{ kind_cluster_name }}-control-plane
+      --format {% raw %}'{{ .State.Running }}'{% endraw %}
+  become: true
+  become_user: vagrant
+  register: kind_apiserver_container
+  changed_when: false
+
+- name: Assert the control-plane container is running
+  ansible.builtin.assert:
+    that:
+      - kind_apiserver_container.stdout | trim == 'true'
+    fail_msg: >-
+      The container {{ kind_cluster_name }}-control-plane is not running.
+      Without it Cilium cannot reach the API server (there is no kube-proxy),
+      and every agent will CrashLoop.
+
+- name: Add the Cilium Helm repository
+  ansible.builtin.command:
+    cmd: helm repo add cilium https://helm.cilium.io/
+  become: true
+  become_user: vagrant
+  register: kind_cilium_repo
+  changed_when: "'has been added' in kind_cilium_repo.stdout"
+  failed_when:
+    - kind_cilium_repo.rc != 0
+    - "'already exists' not in (kind_cilium_repo.stderr | default(''))"
+
+- name: Install Cilium
+  ansible.builtin.command:
+    cmd: >-
+      helm upgrade --install cilium cilium/cilium
+      --version {{ kind_cilium_version }}
+      --namespace {{ kind_cilium_namespace }}
+      --kubeconfig {{ kind_kubeconfig }}
+      --set ipam.mode={{ kind_cilium_ipam_mode }}
+      --set kubeProxyReplacement=true
+      --set k8sServiceHost={{ kind_cluster_name }}-control-plane
+      --set k8sServicePort=6443
+      --set l7Proxy=true
+      --set gatewayAPI.enabled=true
+      --set gatewayAPI.hostNetwork.enabled=true
+      --set gatewayAPI.hostNetwork.nodes.matchLabels.{{ kind_gateway_hostnetwork_node_label }}="true"
+      --set operator.replicas=1
+      --set image.pullPolicy=IfNotPresent
+      --wait --timeout 10m
+  become: true
+  become_user: vagrant
+  register: kind_cilium
+  changed_when: "'STATUS: deployed' in kind_cilium.stdout"
+  # Notes on the flags above:
+  #   kubeProxyReplacement  required by Gateway API, and there is no kube-proxy
+  #   l7Proxy               Envoy, which serves the Gateway listeners
+  #   hostNetwork.enabled   Envoy binds :80/:443 in the node's netns instead of
+  #                         behind a LoadBalancer Service. This is what removes
+  #                         the need for MetalLB or LB-IPAM entirely.
+  #   nodes.matchLabels     pins the listener to the node that carries the
+  #                         80/443 extraPortMappings
+  #   operator.replicas=1   the default of 2 cannot schedule on a lab this size
+
+- name: Wait for all nodes to be Ready
+  # Only reachable now: before Cilium, no node has a working CNI.
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig {{ kind_kubeconfig }} wait --for=condition=Ready nodes --all --timeout=300s
+  become: true
+  become_user: vagrant
+  changed_when: false
+
+- name: Wait for CoreDNS
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ kind_kubeconfig }} -n kube-system
+      wait --for=condition=Ready pod -l k8s-app=kube-dns --timeout=300s
+  become: true
+  become_user: vagrant
+  changed_when: false
+
+- name: Verify Cilium considers itself healthy
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ kind_kubeconfig }} -n {{ kind_cilium_namespace }}
+      exec ds/cilium -c cilium-agent -- cilium-dbg status --brief
+  become: true
+  become_user: vagrant
+  register: kind_cilium_status
+  changed_when: false
+  retries: 10
+  delay: 6
+  until: kind_cilium_status.rc == 0
+
+- name: Confirm the Cilium GatewayClass exists
+  # If the CRDs had not been applied before Cilium started, this is where that
+  # shows up — the install succeeds but no GatewayClass is ever created.
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig {{ kind_kubeconfig }} get gatewayclass cilium
+  become: true
+  become_user: vagrant
+  register: kind_gwclass
+  changed_when: false
+  retries: 10
+  delay: 6
+  until: kind_gwclass.rc == 0
+
+# ---------------------------------------------------------------------------
+# Metrics server
+# ---------------------------------------------------------------------------
+
+- name: Install metrics-server
+  # The HorizontalPodAutoscaler in the chart needs a metrics source. Without
+  # this it reports <unknown> targets and never scales, which looks like a
+  # chart bug rather than a missing cluster component.
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ kind_kubeconfig }} apply -f
+      https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+  become: true
+  become_user: vagrant
+  when: kind_install_metrics_server | bool
+  register: kind_metrics
+  changed_when: "'created' in kind_metrics.stdout or 'configured' in kind_metrics.stdout"
+
+- name: Read the arguments metrics-server is currently running with
+  # The patch below appends to the args list, so it has to be guarded on the
+  # current state. `op: add` against `args/-` appends unconditionally — running
+  # it twice leaves the flag in there twice and reports `patched` every time,
+  # which would make the playbook permanently non-idempotent.
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig {{ kind_kubeconfig }} get deployment metrics-server
+      -n kube-system -o jsonpath={.spec.template.spec.containers[0].args}
+  become: true
+  become_user: vagrant
+  when: kind_install_metrics_server | bool
+  register: kind_metrics_args
+  changed_when: false
+
+- name: Allow metrics-server to run without valid kubelet certificates
+  # kind's kubelets serve self-signed certificates. Without this flag
+  # metrics-server never becomes ready. Acceptable in a lab; in production the
+  # kubelet would present a certificate signed by the cluster CA instead.
+  #
+  # shell rather than command, because the payload has to stay valid JSON.
+  # command splits its argument with shlex, which treats the double quotes as
+  # shell quoting and removes them — kubectl then receives
+  # `[{op:add,path:...}]` and the API server rejects it with "the server
+  # rejected our request due to an error in our request", which says nothing
+  # about quoting. A real shell strips the outer single quotes and leaves the
+  # JSON intact.
+  ansible.builtin.shell:
+    cmd: >-
+      kubectl --kubeconfig {{ kind_kubeconfig }} patch deployment metrics-server
+      -n kube-system --type=json
+      -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+  become: true
+  become_user: vagrant
+  when:
+    - kind_install_metrics_server | bool
+    - "'--kubelet-insecure-tls' not in (kind_metrics_args.stdout | default(''))"
+
+# ---------------------------------------------------------------------------
+
+- name: Open the API server and Gateway ports to the lab subnet
+  community.general.ufw:
+    rule: allow
+    src: "{{ lab_network_cidr }}"
+    port: "{{ item }}"
+    proto: tcp
+    comment: "kind cluster (roles/kind)"
+  loop: ["6443", "80", "443"]
+
+- name: Fetch the kubeconfig to the control node
+  ansible.builtin.fetch:
+    src: "{{ kind_kubeconfig }}"
+    dest: "/opt/infra/.generated/kubeconfig"
+    flat: true
+
+- name: Summarise the cluster
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig {{ kind_kubeconfig }} get nodes -o wide
+  become: true
+  become_user: vagrant
+  register: kind_nodes
+  changed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ kind_nodes.stdout_lines }}
+      CNI: Cilium {{ kind_cilium_version }}
+      (kube-proxy replaced, Gateway API on the node host network)

@@ -1,0 +1,202 @@
+name: Validate
+
+# The only workflow in this repository, and it exists for one reason.
+#
+# ── What this repo does NOT need CI for ────────────────────────────────────
+# Nothing in the delivery path requires an Action here:
+#
+#   image build, scan, push   devops-app's CI
+#   the bump pull request     devops-app's CI, using INFRA_REPO_TOKEN
+#   merging it                a human
+#   deploying it              ArgoCD, polling Git from inside the cluster
+#
+# The cluster is a kind cluster on a workstation. A GitHub-hosted runner
+# cannot reach it and does not need to — that is the whole point of pulling
+# with ArgoCD instead of pushing from CI. The push-based deploy workflow was
+# deleted when ArgoCD was introduced.
+#
+# ── What it DOES need CI for ───────────────────────────────────────────────
+# The bump PR is opened by a bot and merged by a person who is likely to just
+# click the button. The moment it merges, ArgoCD deploys it. This job is the
+# only thing standing between an automated commit and production.
+#
+# It is deliberately small — around two minutes, no cluster, no Docker build.
+# The heavyweight checks (ansible-lint, shellcheck, yamllint, kubeconform,
+# Trivy config) live in `make lint-all` and run locally, because they cover
+# code that changes rarely and by hand.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read      # to confirm the bumped image tag exists in GHCR
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate the chart and the image tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+
+      # -------------------------------------------------------------------
+      - name: Chart renders
+      # -------------------------------------------------------------------
+        run: |
+          set -e
+          for values in "" values-dev.yaml values-prod.yaml; do
+            echo "::group::helm lint ${values:-values.yaml}"
+            helm lint charts/todo-app ${values:+--values charts/todo-app/$values} --strict
+            echo "::endgroup::"
+          done
+
+          mkdir -p .render
+          helm template todo charts/todo-app -f charts/todo-app/values-prod.yaml \
+            --namespace todo > .render/prod.yaml
+          helm template todo charts/todo-app -f charts/todo-app/values-dev.yaml \
+            --namespace todo > .render/dev.yaml
+
+      # -------------------------------------------------------------------
+      - name: No credentials reach production
+      # -------------------------------------------------------------------
+        # The reason ArgoCD can reconcile production from a public repository.
+        # If this ever fails, something sensitive has been committed.
+        run: |
+          set -e
+          if grep -qE '^kind: Secret' .render/prod.yaml; then
+            echo "::error::values-prod renders a Secret; production secrets come from Vault via ExternalSecret"
+            exit 1
+          fi
+          grep -q 'kind: ExternalSecret' .render/prod.yaml \
+            || { echo "::error::values-prod renders no ExternalSecret"; exit 1; }
+          echo "ok: ExternalSecret present, no Secret"
+
+          # The dev profile is deliberately the opposite — it has no Vault.
+          grep -qE '^kind: Secret' .render/dev.yaml \
+            || { echo "::error::values-dev must render a self-contained Secret"; exit 1; }
+          echo "ok: dev renders a self-contained Secret"
+
+      # -------------------------------------------------------------------
+      - name: Rollout-on-config-change still works
+      # -------------------------------------------------------------------
+        # A requirement of this chart, not an incidental detail. Losing the
+        # annotation would be silent: the chart would deploy fine and simply
+        # stop rolling pods when configuration changed.
+        run: |
+          set -e
+          grep -q "checksum/config:" .render/prod.yaml \
+            || { echo "::error::checksum/config annotation is missing"; exit 1; }
+
+          a=$(helm template todo charts/todo-app -f charts/todo-app/values-prod.yaml \
+                | grep -m1 "checksum/config:")
+          b=$(helm template todo charts/todo-app -f charts/todo-app/values-prod.yaml \
+                --set config.pageTitle=changed | grep -m1 "checksum/config:")
+          [ "$a" != "$b" ] \
+            || { echo "::error::checksum/config did not change when config changed"; exit 1; }
+          echo "ok: a config-only change alters the pod template"
+
+      # -------------------------------------------------------------------
+      - name: Routing is consistent
+      # -------------------------------------------------------------------
+        # The HTTPRoute's parentRef and the Gateway live in different files.
+        # Nothing else catches them drifting apart, and the symptom is a 404 at
+        # the edge rather than a failed deploy.
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, yaml
+
+          out = subprocess.run(
+              ["helm", "template", "todo", "charts/todo-app",
+               "-f", "charts/todo-app/values-prod.yaml"],
+              capture_output=True, text=True, check=True).stdout
+
+          docs = [d for d in yaml.safe_load_all(out) if d]
+          if any(d["kind"] == "Ingress" for d in docs):
+              sys.exit("::error::an Ingress reappeared; routing is Gateway API only")
+
+          route = next((d for d in docs if d["kind"] == "HTTPRoute"), None)
+          if route is None:
+              sys.exit("::error::values-prod renders no HTTPRoute")
+
+          gw = next(d for d in yaml.safe_load_all(open("k8s/gateway.yaml"))
+                    if d and d["kind"] == "Gateway")
+
+          ref = route["spec"]["parentRefs"][0]
+          if ref["name"] != gw["metadata"]["name"]:
+              sys.exit(f'::error::parentRef {ref["name"]} != Gateway {gw["metadata"]["name"]}')
+          if ref["namespace"] != gw["metadata"]["namespace"]:
+              sys.exit("::error::parentRef namespace does not match the Gateway")
+          sections = [l["name"] for l in gw["spec"]["listeners"]]
+          if ref.get("sectionName") not in sections:
+              sys.exit(f'::error::sectionName {ref.get("sectionName")} not in {sections}')
+
+          # Under Cilium a standard NetworkPolicy cannot express "from a node",
+          # so the Gateway's traffic would be dropped. See the chart comments.
+          if not any(d["kind"] == "CiliumNetworkPolicy" for d in docs):
+              sys.exit("::error::production must use networkPolicy.type=cilium")
+
+          print(f'ok: HTTPRoute -> {ref["namespace"]}/{ref["name"]} section {ref["sectionName"]}')
+          print("ok: CiliumNetworkPolicy present")
+          PY
+
+      # -------------------------------------------------------------------
+      - name: The bumped image tag exists in the registry
+      # -------------------------------------------------------------------
+        # The check that most justifies this workflow existing.
+        #
+        # The bump PR is generated automatically. If the tag it names is not
+        # actually in GHCR — a typo, a cancelled push job, a deleted package
+        # version — ArgoCD syncs happily and the pods land in ImagePullBackOff.
+        # Nothing in Git looks wrong, so the failure surfaces as "the site is
+        # down" rather than as a bad commit.
+        run: |
+          set -euo pipefail
+
+          repo=$(grep -A5 '^image:' charts/todo-app/values-prod.yaml \
+                 | grep 'repository:' | head -n1 | sed 's/.*repository:[[:space:]]*//' | tr -d '"'"'"'')
+          tag=$(grep -A5 '^image:' charts/todo-app/values-prod.yaml \
+                | grep 'tag:' | head -n1 | sed 's/.*tag:[[:space:]]*//' | tr -d '"'"'"'')
+
+          echo "values-prod.yaml points at ${repo}:${tag}"
+
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          if docker manifest inspect "${repo}:${tag}" > /dev/null 2>&1; then
+            echo "ok: ${repo}:${tag} is present in the registry"
+          else
+            echo "::error::${repo}:${tag} does not exist in the registry."
+            echo "::error::Merging this would leave ArgoCD deploying an unpullable image."
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Validation"
+            echo ""
+            echo "Checked, without touching any cluster:"
+            echo "- chart renders under all three value sets"
+            echo "- production ships an ExternalSecret and no Secret"
+            echo "- the config checksum still changes with configuration"
+            echo "- the HTTPRoute attaches to the Gateway in \`k8s/gateway.yaml\`"
+            echo "- the image tag in \`values-prod.yaml\` exists in GHCR"
+            echo ""
+            echo "Heavier linting (ansible-lint, shellcheck, yamllint, kubeconform,"
+            echo "Trivy config) runs locally via \`make lint-all\`."
+          } >> "$GITHUB_STEP_SUMMARY"

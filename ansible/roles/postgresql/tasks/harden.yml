@@ -1,0 +1,38 @@
+---
+# Network exposure. pg_hba decides who may authenticate; the firewall decides
+# who may reach the port at all. Both, because either alone is one mistake from
+# an open database.
+
+- name: Allow PostgreSQL from the lab subnet only
+  community.general.ufw:
+    rule: allow
+    src: "{{ postgresql_allowed_cidr }}"
+    port: "{{ postgresql_port }}"
+    proto: tcp
+    comment: "PostgreSQL from the lab subnet (roles/postgresql)"
+
+- name: Confirm the port is not open to the world
+  # ufw's default policy is deny, so this should never fire. It is here because
+  # "the default should have covered it" is exactly the assumption that turns
+  # into an exposed database after someone adds a rule in the wrong order.
+  ansible.builtin.command:
+    cmd: ufw status
+  register: postgresql_ufw_status
+  changed_when: false
+
+- name: Fail if PostgreSQL is reachable from anywhere
+  ansible.builtin.assert:
+    that:
+      - "'{{ postgresql_port }}' not in (postgresql_ufw_status.stdout_lines | select('search', 'Anywhere') | join(' '))"
+    fail_msg: >-
+      Port {{ postgresql_port }} appears to be allowed from Anywhere. Review
+      `ufw status` on {{ inventory_hostname }} before continuing.
+    success_msg: "PostgreSQL is restricted to {{ postgresql_allowed_cidr }}"
+
+- name: Restrict the data directory
+  ansible.builtin.file:
+    path: "{{ postgresql_data_dir }}"
+    owner: postgres
+    group: postgres
+    mode: "0700"
+    state: directory

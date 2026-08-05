@@ -1,0 +1,6 @@
+---
+- name: Restart redis
+  ansible.builtin.systemd:
+    name: "{{ redis_service }}"
+    state: restarted
+    daemon_reload: true

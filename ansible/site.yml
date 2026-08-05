@@ -1,0 +1,75 @@
+---
+# Top-level playbook. Run from the control node:
+#
+#     cd /opt/infra/ansible && ansible-playbook site.yml
+#
+# Every role is idempotent: a second run reports changed=0. That is checked in
+# CI and in scripts/smoke-test.sh, because a configuration-management repo whose
+# second run differs from its first is not managing anything.
+
+- name: Baseline every node
+  hosts: lab
+  gather_facts: true
+  roles:
+    - role: common
+      tags: [common]
+
+- name: Provision the database server
+  hosts: db
+  gather_facts: true
+  # Secrets come from group_vars/db/vault.yml, which Ansible loads automatically
+  # because group_vars/db/ is a directory. If it is Vault-encrypted, supply the
+  # password with --vault-password-file. scripts/bootstrap.sh creates one with
+  # random values on first run, so nothing has to be invented by hand.
+  roles:
+    - role: postgresql
+      tags: [postgresql, database]
+    - role: redis
+      tags: [redis, database]
+
+- name: Provision the Vault server
+  hosts: vault
+  gather_facts: true
+  # Installs and starts Vault, then STOPS. Initialization and unsealing are
+  # manual by design — see the long note at the top of roles/vault/tasks/main.yml
+  # and the runbook in INSTALL.md.
+  roles:
+    - role: vault
+      tags: [vault, secrets]
+
+- name: Provision the Kubernetes host
+  hosts: kind
+  gather_facts: true
+  roles:
+    - role: docker
+      tags: [docker]
+    - role: kind
+      tags: [kind, kubernetes]
+
+- name: Configure the control node
+  hosts: control
+  gather_facts: true
+  roles:
+    - role: kubetools
+      tags: [kubetools, kubernetes]
+
+- name: Report what was built
+  hosts: control
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "control  {{ control_host_ip }}  ansible, kubectl, helm"
+          - "kind     {{ kind_host_ip }}  docker + kind cluster '{{ kind_cluster_name }}'"
+          - "db       {{ db_host_ip }}  postgresql {{ postgresql_version | default(16) }} + redis"
+          - "vault    {{ vault_host_ip }}  hashicorp vault (SEALED — manual init required)"
+          - ""
+          - "next:"
+          - "  1. scripts/install-addons.sh   external-secrets, argocd, reloader"
+          - "  2. scripts/vault-init.sh       MANUAL — you keep the unseal keys"
+          - "  3. scripts/vault-unseal.sh     MANUAL — needed after every Vault restart"
+          - "  4. scripts/vault-configure.sh  secrets + kubernetes auth"
+          - "  5. ArgoCD syncs the app automatically, or run scripts/deploy.sh"
+          - "  6. scripts/smoke-test.sh"

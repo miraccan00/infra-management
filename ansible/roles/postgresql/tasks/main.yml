@@ -1,0 +1,35 @@
+---
+# PostgreSQL server: install, configure, provision, harden, back up.
+#
+# Split into files by concern so an individual stage can be re-run with a tag,
+# e.g. `--tags postgresql-config` after changing a tuning value.
+
+- name: Resolve credentials
+  ansible.builtin.import_tasks: credentials.yml
+  tags: [postgresql-install]
+
+- name: Install
+  ansible.builtin.import_tasks: install.yml
+  tags: [postgresql-install]
+
+- name: Configure
+  ansible.builtin.import_tasks: configure.yml
+  tags: [postgresql-config]
+
+# Handlers run at the end of a play by default, but the provisioning tasks below
+# need the new listen_addresses and pg_hba rules to be live before they connect.
+- name: Apply pending configuration changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Provision database and roles
+  ansible.builtin.import_tasks: provision.yml
+  tags: [postgresql-provision]
+
+- name: Harden
+  ansible.builtin.import_tasks: harden.yml
+  tags: [postgresql-harden]
+
+- name: Configure backups
+  ansible.builtin.import_tasks: backup.yml
+  when: postgresql_backup_enabled | bool
+  tags: [postgresql-backup]

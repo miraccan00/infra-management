@@ -1,0 +1,256 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "todo-app.fullname" . }}
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    {{- toYaml .Values.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "todo-app.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # ------------------------------------------------------------------
+        # Configuration checksums — why a config-only change causes a rollout
+        # ------------------------------------------------------------------
+        # A ConfigMap mounted as environment variables is read once, at process
+        # start. Editing the ConfigMap changes nothing for pods that are already
+        # running: Kubernetes does not restart them, and gunicorn never re-reads
+        # its environment. The usual result is a "deployed" config change that
+        # silently is not in effect, discovered days later.
+        #
+        # Hashing the rendered ConfigMap and Secret into an annotation on the
+        # POD TEMPLATE fixes that. The template is part of the Deployment's spec,
+        # so changing the hash changes the pod-template-hash, which makes
+        # Kubernetes create a new ReplicaSet and roll it out — the same path as
+        # an image change, with the same safety properties (maxUnavailable: 0,
+        # readiness gating, automatic rollback on failure).
+        #
+        # The annotation must be on the pod template, not on the Deployment's
+        # own metadata: an annotation up there is not part of the pod spec and
+        # changing it rolls nothing.
+        #
+        # Proof: scripts/demo-config-rollout.sh
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and (not .Values.secrets.existingSecret) (not .Values.externalSecrets.enabled) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.externalSecrets.enabled }}
+        # When External Secrets owns the Secret, Helm cannot checksum its
+        # CONTENTS — the values live in Vault and never pass through the
+        # template. Hashing the ExternalSecret still catches a change to which
+        # keys are pulled or where they come from, but not a rotation of the
+        # values themselves.
+        #
+        # The Reloader annotation below is what covers that remaining case: it
+        # watches the Secret in the cluster and restarts this Deployment when
+        # ESO writes a new version. Without it, rotating a password in Vault
+        # updates the Kubernetes Secret while every running pod keeps serving
+        # with the old one — the same silent-staleness failure the
+        # checksum/config annotation exists to prevent, just moved.
+        checksum/externalsecret: {{ include (print $.Template.BasePath "/externalsecret.yaml") . | sha256sum }}
+        secret.reloader.stakater.com/reload: {{ include "todo-app.secretName" . }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "todo-app.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "todo-app.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- if or .Values.podAntiAffinity.enabled .Values.affinity }}
+      affinity:
+        {{- with .Values.affinity }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.podAntiAffinity.enabled }}
+        podAntiAffinity:
+          {{- if eq .Values.podAntiAffinity.type "required" }}
+          # Hard constraint. Two replicas on one node is one node failure from a
+          # full outage, and the cluster has two workers, so this is satisfiable.
+          # If it ever is not, a Pending pod is a clearer signal than a silently
+          # co-located pair.
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
+              labelSelector:
+                matchLabels:
+                  {{- include "todo-app.selectorLabels" . | nindent 18 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
+                labelSelector:
+                  matchLabels:
+                    {{- include "todo-app.selectorLabels" . | nindent 20 }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+
+      {{- if .Values.topologySpreadConstraints.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.topologySpreadConstraints.maxSkew }}
+          topologyKey: {{ .Values.topologySpreadConstraints.topologyKey }}
+          whenUnsatisfiable: {{ .Values.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "todo-app.selectorLabels" . | nindent 14 }}
+      {{- end }}
+
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.targetPort }}
+              protocol: TCP
+
+          # Non-secret configuration. Its sha256 is in checksum/config above.
+          envFrom:
+            - configMapRef:
+                name: {{ include "todo-app.fullname" . }}
+
+          env:
+            # These are declared individually rather than relying on envFrom
+            # because Kubernetes' $(VAR) expansion below can only reference
+            # variables defined in this list — values injected via envFrom are
+            # not visible to it.
+            - name: POSTGRES_HOST
+              value: {{ include "todo-app.postgresqlHost" . | quote }}
+            - name: POSTGRES_PORT
+              value: {{ include "todo-app.postgresqlPort" . | quote }}
+            - name: POSTGRES_DB
+              value: {{ include "todo-app.postgresqlDatabase" . | quote }}
+            - name: POSTGRES_USER
+              value: {{ include "todo-app.postgresqlUser" . | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: REDIS_HOST
+              value: {{ include "todo-app.redisHost" . | quote }}
+            - name: REDIS_PORT
+              value: {{ include "todo-app.redisPort" . | quote }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: REDIS_PASSWORD
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: DJANGO_SECRET_KEY
+
+            # Assembled by the kubelet from the variables above. Keeping the
+            # password out of the ConfigMap means it never appears in
+            # `kubectl describe configmap` or in the checksum'd plaintext.
+            - name: DATABASE_URL
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)"
+            - name: REDIS_URL
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/{{ .Values.redis.external.database }}"
+
+            # Surfaced in the page footer and in every log line, so "which pod
+            # served this" is answerable without correlating timestamps.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: RELEASE_TAG
+              value: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+
+          # Startup gates liveness: a slow first boot would otherwise be killed
+          # by the liveness probe in a loop that never converges.
+          startupProbe:
+            httpGet:
+              path: {{ .Values.probes.startup.path }}
+              port: http
+              {{- include "todo-app.probeHostHeader" . | nindent 14 }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http
+              {{- include "todo-app.probeHostHeader" . | nindent 14 }}
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http
+              {{- include "todo-app.probeHostHeader" . | nindent 14 }}
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            successThreshold: {{ .Values.probes.readiness.successThreshold }}
+
+          lifecycle:
+            preStop:
+              # Endpoint removal and SIGTERM happen concurrently, so requests
+              # can still arrive after shutdown begins. Sleeping first lets
+              # endpoint propagation finish before gunicorn stops accepting,
+              # which is the difference between a clean rollout and a handful
+              # of 502s per deploy.
+              exec:
+                command: ["sleep", "{{ .Values.preStopSleepSeconds }}"]
+
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+
+          volumeMounts:
+            # readOnlyRootFilesystem is on, so anything that needs to write
+            # needs an explicit writable mount.
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

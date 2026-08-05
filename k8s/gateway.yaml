@@ -1,0 +1,69 @@
+# The shared Gateway — cluster infrastructure, not part of the application.
+#
+# This split is the main thing Gateway API buys over Ingress. With Ingress, one
+# object mixed together "which port and certificate the cluster listens on" and
+# "which path routes to my service", so an application team editing its own
+# routing was editing an object that also defined the cluster's edge.
+#
+# Gateway API separates the two roles:
+#
+#   GatewayClass   the controller  (Cilium provides "cilium")
+#   Gateway        infrastructure  ← this file, owned by whoever runs the cluster
+#   HTTPRoute      application     ← charts/todo-app, owned by the app team
+#
+# An HTTPRoute attaches to a Gateway by reference, and `allowedRoutes` below
+# controls which namespaces may do so. The app team can change its own routing
+# freely without ever touching the listener.
+#
+# Applied by scripts/install-addons.sh.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gateway
+  labels:
+    # Referenced by allowedRoutes and by the application's NetworkPolicy.
+    kubernetes.io/metadata.name: gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: todo-gateway
+  namespace: gateway
+spec:
+  # Created by Cilium once gatewayAPI.enabled=true and the CRDs are present.
+  gatewayClassName: cilium
+
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "todo.local"
+      allowedRoutes:
+        # Routes may attach from other namespaces — the application lives in
+        # `todo`, not here. Restricted by label so an arbitrary namespace
+        # cannot publish itself on the cluster edge.
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              gateway-access: "true"
+
+  # No TLS listener yet.
+  #
+  # Adding one is a listener block with `protocol: HTTPS` and a
+  # certificateRefs pointing at a Secret in `cilium-secrets` — Cilium syncs
+  # referenced TLS secrets there. With cert-manager issuing the certificate,
+  # this is the point where the application's sslRedirect, sessionCookieSecure
+  # and csrfCookieSecure values in values-prod.yaml would all flip to true.
+
+# Cilium runs the Envoy for this Gateway in HOST NETWORK mode, pinned by
+# gatewayAPI.hostNetwork.nodes.matchLabels to nodes labelled
+# ingress-ready=true — the kind control-plane node, which also carries the
+# 80/443 extraPortMappings.
+#
+# That is why this Gateway has no address of its own and why the cluster needs
+# no LoadBalancer, no MetalLB and no Cilium LB-IPAM. The full path is:
+#
+#   host → 192.168.56.11:80 → kind port mapping → node :80 (host netns)
+#        → Envoy → HTTPRoute → Service → pod

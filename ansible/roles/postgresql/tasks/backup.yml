@@ -1,0 +1,58 @@
+---
+# Nightly logical backup with rotation.
+#
+# pg_dump is the right tool at this scale: the database is small, and a plain
+# dump restores anywhere without matching binaries or WAL history. A real
+# production estate would add pgBackRest or WAL archiving for point-in-time
+# recovery — noted in the README rather than pretended to here.
+
+- name: Create the backup directory
+  ansible.builtin.file:
+    path: "{{ postgresql_backup_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Install the backup script
+  ansible.builtin.template:
+    src: pg-backup.sh.j2
+    dest: /usr/local/bin/pg-backup.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Schedule the nightly backup
+  ansible.builtin.cron:
+    name: "postgresql logical backup"
+    user: postgres
+    hour: "{{ postgresql_backup_hour }}"
+    minute: "15"
+    job: "/usr/local/bin/pg-backup.sh >> /var/log/postgresql/backup.log 2>&1"
+    state: present
+
+- name: Run the backup once so the schedule is proven, not assumed
+  # A backup job nobody has ever executed is not a backup. Running it here means
+  # a broken script fails the playbook instead of failing silently at 02:15.
+  become: true
+  become_user: postgres
+  ansible.builtin.command:
+    cmd: /usr/local/bin/pg-backup.sh
+  register: postgresql_first_backup
+  changed_when: postgresql_first_backup.rc == 0
+
+- name: Confirm a dump was produced
+  ansible.builtin.find:
+    paths: "{{ postgresql_backup_dir }}"
+    patterns: "{{ postgresql_app_database }}-*.sql.gz"
+  register: postgresql_backup_files
+
+- name: Assert the backup is non-empty
+  ansible.builtin.assert:
+    that:
+      - postgresql_backup_files.matched > 0
+      - (postgresql_backup_files.files | map(attribute='size') | max) > 0
+    fail_msg: "The backup script ran but produced no usable dump."
+    success_msg: >-
+      Backup verified:
+      {{ postgresql_backup_files.matched }} file(s) in {{ postgresql_backup_dir }}

@@ -1,0 +1,134 @@
+# The Vagrant lab's "production" profile.
+#
+# PostgreSQL and Redis are the Ansible-provisioned VM at 192.168.56.12; the
+# application runs two replicas across the two kind workers.
+#
+# image.tag on the line below is what the promote job in the application repo
+# rewrites. That single line is the entire content of an automated deploy PR.
+
+image:
+  repository: ghcr.io/miraccan00/helloworldapp
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+config:
+  environmentName: "production"
+  pageTitle: "Todo"
+  debug: "false"
+  logLevel: "INFO"
+  allowedHosts: "todo.local,192.168.56.11,localhost,127.0.0.1"
+  csrfTrustedOrigins: "http://todo.local"
+  todoCacheTtl: "300"
+  gunicornWorkers: "3"
+
+  # The lab ingress terminates plain HTTP, so forcing HTTPS here would produce
+  # a redirect loop. With cert-manager and a real certificate all three of these
+  # become "true" and hstsSeconds becomes 31536000 — that is the only
+  # difference between this profile and a genuinely public one.
+  sslRedirect: "false"
+  sessionCookieSecure: "false"
+  csrfCookieSecure: "false"
+  hstsSeconds: "0"
+
+# preferred, not required: with 2 replicas on 2 workers a required rule leaves
+# the rolling update's surge pod unschedulable and every deploy hangs. See the
+# long note in values.yaml.
+podAntiAffinity:
+  enabled: true
+  type: preferred
+  topologyKey: kubernetes.io/hostname
+
+topologySpreadConstraints:
+  enabled: true
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Off by default: with two nodes and a required anti-affinity rule, the third
+# replica the HPA would create has nowhere to go. Enable it alongside a larger
+# node pool, or relax the anti-affinity to preferred first.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+
+httpRoute:
+  enabled: true
+  parentRef:
+    name: todo-gateway
+    namespace: gateway
+    sectionName: http
+  hostnames:
+    - todo.local
+  timeouts:
+    request: 65s
+    backendRequest: 65s
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 512Mi}
+
+postgresql:
+  mode: external
+  inClusterEnabled: false
+  external:
+    host: "192.168.56.12"
+    port: 5432
+    database: "todoapp"
+    username: "todoapp"
+
+redis:
+  mode: external
+  inClusterEnabled: false
+  external:
+    host: "192.168.56.12"
+    port: 6379
+    database: 0
+
+# ---------------------------------------------------------------------------
+# Secrets come from HashiCorp Vault, not from this file and not from --set
+# ---------------------------------------------------------------------------
+# This is what makes it safe for ArgoCD to reconcile production from a public
+# Git repository: there is nothing sensitive here to leak. The chart declares
+# which secrets it needs and where they live; External Secrets Operator fetches
+# the values at runtime using the pod's own ServiceAccount identity.
+#
+# Prerequisites, in order (see INSTALL.md):
+#   1. scripts/install-addons.sh    installs ESO and the ClusterSecretStore
+#   2. scripts/vault-init.sh        MANUAL — you hold the unseal keys
+#   3. scripts/vault-unseal.sh      MANUAL — after every Vault restart
+#   4. scripts/vault-configure.sh   writes the secrets and the auth role
+#
+# If Vault is sealed, the ExternalSecret never becomes Ready, the Secret is
+# never created, and the pods do not start. That is the correct behaviour: an
+# application that cannot get its real credentials should fail loudly rather
+# than start with placeholder ones.
+externalSecrets:
+  enabled: true
+  refreshInterval: 1h
+  remotePath: todo-app/production
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+
+# Unused while externalSecrets.enabled is true. Kept empty so that nothing can
+# be committed here by accident.
+secrets:
+  existingSecret: ""
+  secretKey: ""
+  databasePassword: ""
+  redisPassword: ""
+
+networkPolicy:
+  enabled: true
+  type: cilium
+  externalDatabaseCIDR: "192.168.56.0/24"
+
+migrations:
+  enabled: true

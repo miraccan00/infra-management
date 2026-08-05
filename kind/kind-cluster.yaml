@@ -1,0 +1,109 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: todo-lab
+
+# One control plane and two workers.
+#
+# Two workers rather than one is what makes the scheduling constraints in the
+# Helm chart mean something: with a single node, podAntiAffinity and
+# topologySpreadConstraints are satisfied trivially and prove nothing.
+
+networking:
+  # Explicit and non-overlapping with 192.168.56.0/24 (the lab subnet holding
+  # the database and Vault) and with Docker's own pools. An overlap here is
+  # subtle and presents as intermittent connection failures to PostgreSQL.
+  podSubnet: "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+
+  apiServerAddress: "0.0.0.0"
+  apiServerPort: 6443
+
+  # ── Cilium ───────────────────────────────────────────────────────────────
+  # kindnet is disabled and Cilium takes over as the CNI.
+  #
+  # Consequence to be aware of when reading roles/kind/tasks/main.yml: with no
+  # CNI installed, the nodes stay NotReady and CoreDNS stays Pending until
+  # Cilium is applied. `kind create cluster --wait` would therefore time out,
+  # so the role creates the cluster WITHOUT --wait, installs Cilium, and only
+  # then waits for Ready. Getting that order wrong looks like a broken cluster.
+  disableDefaultCNI: true
+
+  # No kube-proxy either. Cilium replaces it with eBPF
+  # (kubeProxyReplacement=true), which is also a hard prerequisite for its
+  # Gateway API support.
+  #
+  # Because there is no kube-proxy, the in-cluster `kubernetes` Service does
+  # not resolve until Cilium is running — so Cilium itself must be told how to
+  # reach the API server directly via k8sServiceHost/k8sServicePort. The role
+  # reads the control-plane container's address for that.
+  kubeProxyMode: "none"
+
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
+    kubeadmConfigPatches:
+      # The API server certificate has to name the address other hosts dial it
+      # on. apiServerAddress above is 0.0.0.0 so the server binds every
+      # interface, and kind derives the certificate SANs from that value — which
+      # yields a certificate valid for 10.96.0.1, the control-plane container's
+      # Docker address, and the literal 0.0.0.0. None of those is usable from
+      # the control node: the connection succeeds and then fails verification
+      # with "certificate is valid for ..., not 192.168.56.11".
+      #
+      # Adding the lab address as an explicit SAN is what makes the exported
+      # kubeconfig work without disabling TLS verification. It is spelled out
+      # rather than templated because this file is copied verbatim, and the
+      # address is fixed by NETWORK_PREFIX in the Vagrantfile and by
+      # ansible/inventory/hosts.ini. Those three have to agree.
+      #
+      # SANs are baked in at cluster creation: changing this has no effect on a
+      # cluster that already exists, which must be deleted and recreated.
+      - |
+        kind: ClusterConfiguration
+        apiServer:
+          certSANs:
+            - "192.168.56.11"
+            - "127.0.0.1"
+            - "localhost"
+
+      # `ingress-ready` selects which node opens the Gateway's listener.
+      #
+      # Cilium's Gateway API runs in host-network mode here, so Envoy binds
+      # :80 and :443 directly in the node's network namespace rather than
+      # behind a LoadBalancer Service. This label is what
+      # gatewayAPI.hostNetwork.nodes.matchLabels selects, and it lines up with
+      # the extraPortMappings below — the two must name the same node or
+      # nothing reaches the cluster from outside.
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      # The entire external access path, with no LoadBalancer anywhere:
+      #
+      #   host → 192.168.56.11:80 (kind VM) → this mapping →
+      #   control-plane node :80 (host netns) → Cilium Envoy →
+      #   HTTPRoute → Service → pod
+      - containerPort: 80
+        hostPort: 80
+        listenAddress: "0.0.0.0"
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 443
+        listenAddress: "0.0.0.0"
+        protocol: TCP
+
+  - role: worker
+    image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
+    labels:
+      topology.kubernetes.io/zone: zone-a
+      node-role: application
+
+  - role: worker
+    image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
+    labels:
+      # Two synthetic zones so topologySpreadConstraints has a real topology
+      # key to spread across, rather than every node looking identical.
+      topology.kubernetes.io/zone: zone-b
+      node-role: application

@@ -1,0 +1,143 @@
+{{- if and .Values.networkPolicy.enabled (eq .Values.networkPolicy.type "cilium") }}
+{{/*
+Network policy expressed in Cilium's own vocabulary.
+
+This is not a stylistic preference over the standard NetworkPolicy next door —
+under Cilium the standard one is WRONG, and it fails in a way that is genuinely
+hard to diagnose.
+
+Cilium resolves every source to an identity. Cluster nodes get `host` (the
+local node) or `remote-node` (any other node); only genuinely external
+addresses get `world`. A Kubernetes NetworkPolicy `ipBlock` rule matches
+`world` and nothing else, so `ipBlock: 0.0.0.0/0` does NOT permit traffic from
+a node — no matter how broad it looks.
+
+That matters here because BOTH legitimate sources of traffic to these pods
+originate in a node's network namespace:
+
+  * Cilium's Gateway API Envoy, which runs in host-network mode so the cluster
+    needs no LoadBalancer
+  * kubelet liveness and readiness probes
+
+Observed symptom when this was a standard NetworkPolicy: the Gateway reported
+Programmed, the HTTPRoute reported Accepted and ResolvedRefs, every pod was
+Ready — and every request through the Gateway returned 503. Probes passed the
+whole time, because Cilium allows host→pod on the SAME node by default and
+kubelet is always same-node; Envoy sat on the control-plane and the pods on the
+workers, so its traffic was `remote-node` and was dropped.
+
+`fromEntities` says exactly what is meant, and is narrower than the ipBlock it
+replaces: the cluster's own nodes, not the entire internet.
+*/}}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "todo-app.fullname" . }}
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+spec:
+  # Web pods only. The in-cluster databases carry a different
+  # app.kubernetes.io/name and are not selected here.
+  endpointSelector:
+    matchLabels:
+      {{- include "todo-app.selectorLabels" . | nindent 6 }}
+
+  ingress:
+    - fromEntities:
+        # `ingress` is the reserved identity Cilium gives its OWN Gateway API
+        # and Ingress Envoy proxy. It is not `host` or `remote-node`, even
+        # though that Envoy runs in the node's network namespace — Cilium
+        # relabels traffic leaving its L7 proxy.
+        #
+        # This was found by reading the datapath rather than the docs. With
+        # only host/remote-node allowed, every request through the Gateway was
+        # dropped and `cilium-dbg monitor --type drop` said exactly why:
+        #
+        #   xx drop (Policy denied) ... identity ingress->41767:
+        #   10.244.0.213:42751 -> 10.244.1.183:8000 tcp SYN
+        #
+        # Omitting this entity is a 503 at the edge with a Programmed Gateway,
+        # an Accepted HTTPRoute and Ready pods — nothing else points at policy.
+        - ingress
+        # kubelet probes: same node, and any other node.
+        - host
+        - remote-node
+        # Cilium's own connectivity health checks.
+        - health
+      toPorts:
+        - ports:
+            - port: "{{ .Values.service.targetPort }}"
+              protocol: TCP
+
+    # The chart's own `helm test` pod.
+    #
+    # It needs saying out loud, which is a good sign: this policy is tight
+    # enough that it denied the test suite. Under the previous standard
+    # NetworkPolicy the blanket `ipBlock: 0.0.0.0/0` had quietly covered it.
+    #
+    # Scoped to the test component's labels rather than the namespace, so the
+    # Service is not opened to everything that happens to run alongside it.
+    - fromEndpoints:
+        - matchLabels:
+            {{- include "todo-app.componentSelectorLabels" (list . "test") | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "{{ .Values.service.targetPort }}"
+              protocol: TCP
+
+  egress:
+    # DNS. Forgetting this is the classic policy mistake: everything resolves
+    # by name, so its absence breaks every connection with an error that says
+    # nothing about network policy.
+    #
+    # L3/L4 only, deliberately. Adding a `rules.dns` block would send DNS
+    # through Cilium's L7 proxy, which is what toFQDNs policies need — but that
+    # subsystem is not enabled here, and requesting it makes the whole policy
+    # fail validation with "FQDN regex compilation LRU not yet initialized"
+    # while still appearing to be applied. Nothing in this chart names an
+    # egress target by hostname, so the L7 parse buys nothing.
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+
+    {{- if eq .Values.postgresql.mode "external" }}
+    # The database and Vault VMs. Off-cluster addresses have the `world`
+    # identity, so here a CIDR rule IS the right tool — the opposite of the
+    # ingress case above.
+    - toCIDR:
+        - {{ .Values.networkPolicy.externalDatabaseCIDR }}
+      toPorts:
+        - ports:
+            - port: "{{ .Values.postgresql.external.port }}"
+              protocol: TCP
+            - port: "{{ .Values.redis.external.port }}"
+              protocol: TCP
+    {{- end }}
+
+    {{- if .Values.postgresql.inClusterEnabled }}
+    - toEndpoints:
+        - matchLabels:
+            {{- include "todo-app.componentSelectorLabels" (list . "postgresql") | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+    {{- end }}
+
+    {{- if .Values.redis.inClusterEnabled }}
+    - toEndpoints:
+        - matchLabels:
+            {{- include "todo-app.componentSelectorLabels" (list . "redis") | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: "6379"
+              protocol: TCP
+    {{- end }}
+{{- end }}

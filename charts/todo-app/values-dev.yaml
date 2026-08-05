@@ -1,0 +1,111 @@
+# Everything in-cluster, nothing external.
+#
+# Used by CI (GitHub-hosted runners have no database VM) and by anyone who wants
+# `helm install` to produce a working stack from nothing. This is the mode that
+# satisfies the "deploy the DB with a Helm chart" part of the brief.
+#
+# The credentials below are test values, committed deliberately. They exist so
+# the two sides of the connection agree; nothing here is used outside a
+# throwaway cluster. Production uses secrets.existingSecret instead.
+
+replicaCount: 1
+
+image:
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+config:
+  environmentName: "dev"
+  pageTitle: "Todo (dev)"
+  logLevel: "DEBUG"
+  allowedHosts: "*"
+  csrfTrustedOrigins: "http://todo.local,http://localhost:8080"
+  sslRedirect: "false"
+  sessionCookieSecure: "false"
+  csrfCookieSecure: "false"
+  hstsSeconds: "0"
+  gunicornWorkers: "2"
+
+# A single node in CI cannot satisfy a required anti-affinity rule, and one
+# replica has nothing to spread anyway.
+podAntiAffinity:
+  enabled: false
+topologySpreadConstraints:
+  enabled: false
+podDisruptionBudget:
+  enabled: false
+
+# The Gateway is available on this path too.
+#
+# scripts/create-cluster.sh installs Cilium, the Gateway API CRDs and the
+# shared Gateway, so a workstation running `make kind-up` gets the same routing
+# stack as the full lab — Envoy on the node host network, no LoadBalancer.
+# The smoke tests still use a port-forward, so this does not have to work for
+# them to pass; it is here so the Gateway path is exercised rather than only
+# described.
+#
+# Set INSTALL_GATEWAY=0 when creating the cluster and this becomes a dangling
+# HTTPRoute with nothing to attach to — harmless, but turn it off too.
+httpRoute:
+  enabled: true
+
+# CI runners are small.
+resources:
+  requests: {cpu: 50m, memory: 192Mi}
+  limits: {memory: 384Mi}
+
+postgresql:
+  mode: in-cluster
+  inClusterEnabled: true
+  external:
+    database: "todoapp"
+    username: "todoapp"
+    port: 5432
+  inCluster:
+    image: postgres:16-alpine
+    persistence:
+      enabled: false     # ephemeral: the cluster is destroyed after the run
+      size: 1Gi
+    resources:
+      requests: {cpu: 50m, memory: 192Mi}
+      limits: {memory: 384Mi}
+
+redis:
+  mode: in-cluster
+  inClusterEnabled: true
+  external:
+    port: 6379
+    database: 0
+  inCluster:
+    image: redis:7-alpine
+    maxmemory: 128mb
+    persistence:
+      enabled: false
+      size: 1Gi
+    resources:
+      requests: {cpu: 25m, memory: 96Mi}
+      limits: {memory: 192Mi}
+
+# No Vault in this profile.
+#
+# CI runners have no Vault VM, and requiring one would mean the e2e job could
+# not run at all. The chart therefore generates its own Secret here. This is the
+# one place in the repository where credentials appear in plaintext, they are
+# obviously fake, and they only ever reach a cluster that is destroyed minutes
+# later.
+externalSecrets:
+  enabled: false
+
+# The in-cluster StatefulSets read their passwords from this same Secret, so
+# the application and the databases cannot disagree about the credential.
+secrets:
+  secretKey: "dev-only-not-a-real-secret-key-0123456789abcdefghijklmnopqrstuv"
+  databasePassword: "dev-only-postgres-password"
+  redisPassword: "dev-only-redis-password"
+
+# CI now runs Cilium too, so the policy is enabled here as well — it is the
+# component most likely to break silently, and a test that skips it would have
+# missed the ipBlock/fromEntities problem entirely.
+networkPolicy:
+  enabled: true
+  type: cilium

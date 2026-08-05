@@ -1,0 +1,30 @@
+---
+# Shared across every host in the lab.
+
+lab_network_cidr: "192.168.56.0/24"
+db_host_ip: "192.168.56.12"
+kind_host_ip: "192.168.56.11"
+control_host_ip: "192.168.56.10"
+vault_host_ip: "192.168.56.13"
+
+lab_timezone: "UTC"
+
+# Debian/Go release-artifact naming for this host's CPU. Defined once here
+# rather than as an inline ternary in every download task, so adding a third
+# architecture is a one-line change.
+lab_arch: "{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}"
+
+# Application identity, used to name the database, its role, and the Kubernetes
+# release. Changing it here changes it consistently everywhere.
+app_name: "todo-app"
+app_db_name: "todoapp"
+app_db_user: "todoapp"
+
+# Tool versions are pinned rather than tracking latest, so a rebuild six months
+# from now produces the same cluster.
+kubernetes_version: "v1.31.4"
+kind_version: "v0.25.0"
+helm_version: "v3.16.3"
+kubectl_version: "v1.31.4"
+
+kind_cluster_name: "todo-lab"

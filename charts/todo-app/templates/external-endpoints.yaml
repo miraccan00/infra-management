@@ -1,0 +1,90 @@
+{{/*
+Reaching a database that lives outside the cluster.
+
+A Service with no selector does not get Endpoints generated for it, so the
+EndpointSlice is supplied by hand. The result is an ordinary ClusterIP Service
+name that happens to resolve to a VM on the lab network.
+
+This is what makes `postgresql.mode` invisible to the application: whether the
+database is the Bitnami subchart or a host at 192.168.56.12, the connection
+string names an in-cluster Service either way. Switching modes is a values
+change with no application change and no rebuild.
+
+ExternalName would have been simpler, but it returns a CNAME — which breaks
+NetworkPolicy egress rules and gives no port remapping. An EndpointSlice keeps
+the Service a real ClusterIP with real endpoints.
+*/}}
+
+{{- if eq .Values.postgresql.mode "external" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "todo-app.fullname" . }}-postgresql-external
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  type: ClusterIP
+  ports:
+    - name: postgresql
+      port: {{ .Values.postgresql.external.port }}
+      targetPort: {{ .Values.postgresql.external.port }}
+      protocol: TCP
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: {{ include "todo-app.fullname" . }}-postgresql-external
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    # This label is what binds the slice to the Service above. Without it the
+    # Service exists with no endpoints and connections fail with no obvious
+    # cause.
+    kubernetes.io/service-name: {{ include "todo-app.fullname" . }}-postgresql-external
+addressType: IPv4
+ports:
+  - name: postgresql
+    port: {{ .Values.postgresql.external.port }}
+    protocol: TCP
+endpoints:
+  - addresses:
+      - {{ .Values.postgresql.external.host | quote }}
+    conditions:
+      ready: true
+{{- end }}
+
+{{- if eq .Values.redis.mode "external" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "todo-app.fullname" . }}-redis-external
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cache
+spec:
+  type: ClusterIP
+  ports:
+    - name: redis
+      port: {{ .Values.redis.external.port }}
+      targetPort: {{ .Values.redis.external.port }}
+      protocol: TCP
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: {{ include "todo-app.fullname" . }}-redis-external
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    kubernetes.io/service-name: {{ include "todo-app.fullname" . }}-redis-external
+addressType: IPv4
+ports:
+  - name: redis
+    port: {{ .Values.redis.external.port }}
+    protocol: TCP
+endpoints:
+  - addresses:
+      - {{ .Values.redis.external.host | quote }}
+    conditions:
+      ready: true
+{{- end }}

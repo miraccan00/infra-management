@@ -1,0 +1,56 @@
+---
+# Defaults. Everything here is overridable from group_vars; nothing here is a
+# secret. Real credentials come from the Vault file — see vault.yml.example.
+
+postgresql_version: 16
+postgresql_port: 5432
+postgresql_listen_addresses: "*"
+
+postgresql_allowed_cidr: "192.168.56.0/24"
+postgresql_auth_method: "scram-sha-256"
+
+# Memory settings. The defaults below suit a 2 GB host; on real hardware these
+# would be recalculated rather than inherited.
+postgresql_shared_buffers: "512MB"
+postgresql_effective_cache_size: "1536MB"
+postgresql_maintenance_work_mem: "128MB"
+postgresql_work_mem: "8MB"
+postgresql_wal_buffers: "16MB"
+postgresql_max_connections: 100
+postgresql_max_wal_size: "2GB"
+postgresql_min_wal_size: "128MB"
+postgresql_checkpoint_completion_target: 0.9
+
+# SSDs. Lower random_page_cost tells the planner that index scans are cheaper
+# than the spinning-disk default of 4.0 assumes, which is usually the single
+# highest-impact planner setting on modern storage.
+postgresql_random_page_cost: 1.1
+postgresql_effective_io_concurrency: 200
+
+postgresql_log_min_duration_statement: 200
+postgresql_log_checkpoints: "on"
+postgresql_log_connections: "on"
+postgresql_log_disconnections: "on"
+postgresql_log_lock_waits: "on"
+postgresql_log_line_prefix: "%m [%p] %q%u@%d "
+
+# Replication is not configured in the lab, but wal_level=replica costs almost
+# nothing and means a standby or a base backup can be added without a restart.
+postgresql_wal_level: "replica"
+
+postgresql_app_database: "todoapp"
+postgresql_app_user: "todoapp"
+
+# Where a generated password is persisted when no Vault file exists. The
+# `password` lookup runs on the control node, so this path is local to it.
+# Generating once and re-reading is what keeps repeated runs idempotent.
+postgresql_generated_password_path: "/opt/infra/.generated/postgresql_app_password"
+
+postgresql_backup_enabled: true
+postgresql_backup_dir: "/var/backups/postgresql"
+postgresql_backup_retention_days: 7
+postgresql_backup_hour: 2
+
+postgresql_data_dir: "/var/lib/postgresql/{{ postgresql_version }}/main"
+postgresql_config_dir: "/etc/postgresql/{{ postgresql_version }}/main"
+postgresql_service: "postgresql"

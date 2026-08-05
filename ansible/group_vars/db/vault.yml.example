@@ -1,0 +1,31 @@
+---
+# Template for group_vars/db/vault.yml.
+#
+# Copy, fill in real values, then encrypt:
+#
+#     cp vault.yml.example vault.yml
+#     ansible-vault encrypt vault.yml
+#
+# vault.yml is gitignored. The encrypted file is what would be committed in a
+# real repository; the vault password itself comes from a password manager or
+# from --vault-password-file pointing outside the tree.
+#
+# scripts/bootstrap.sh generates a vault.yml with random passwords if none
+# exists, so the lab comes up without anyone having to invent credentials.
+
+# Password for the application's PostgreSQL role. Not a superuser: the app can
+# read and write its own schema and nothing else.
+vault_postgresql_app_password: "CHANGE-ME-application-role-password"
+
+# Password for the postgres superuser. Only used by the role itself for
+# administration; the application never sees it.
+vault_postgresql_admin_password: "CHANGE-ME-superuser-password"
+
+# requirepass for Redis. Redis has no user model in this configuration, so this
+# single credential is the whole authentication story — which is exactly why
+# the firewall rule scoping it to the lab subnet matters as much as the password.
+vault_redis_password: "CHANGE-ME-redis-password"
+
+# Django SECRET_KEY for the deployed application. Must be at least 50 characters
+# with reasonable entropy or `manage.py check --deploy` rejects it.
+vault_django_secret_key: "CHANGE-ME-at-least-fifty-characters-of-random-material-here"

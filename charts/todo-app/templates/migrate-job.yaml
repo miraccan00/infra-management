@@ -1,0 +1,172 @@
+{{- if .Values.migrations.enabled }}
+{{/*
+Schema migrations as a Helm hook.
+
+Running `migrate` from the container entrypoint means every replica races to
+apply the same migrations at the same time on every rollout. Postgres DDL locks
+mostly serialise that, but "mostly" is not a property to build a deploy process
+on, and a partially-applied schema is unpleasant to unpick by hand.
+
+As a pre-install/pre-upgrade hook this runs exactly once, and — importantly —
+Helm waits for it to succeed before touching the Deployment. A failed migration
+therefore aborts the release with the old pods still serving, instead of rolling
+out code that expects a schema it did not get.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "todo-app.fullname" . }}-migrate
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    # post-install on a fresh install, in every mode — because this Job consumes
+    # resources that the install itself creates:
+    #
+    #   envFrom.configMapRef -> the release's ConfigMap
+    #   POSTGRES_PASSWORD    -> the release's Secret, which with
+    #                           externalSecrets.enabled is not even rendered by
+    #                           the chart; External Secrets writes it after the
+    #                           ExternalSecret resource is applied.
+    #
+    # Helm creates pre-install hooks before any of that exists, so the pod is
+    # admitted and then stalls with "configmap ... not found" until
+    # activeDeadlineSeconds expires. What surfaces is `DeadlineExceeded`, which
+    # names neither the ConfigMap nor the ordering — and with --atomic the whole
+    # release is rolled back, taking the evidence with it.
+    #
+    # In in-cluster mode there is a second, independent reason: the database is
+    # created BY this release, so a pre-install hook would wait for a
+    # StatefulSet that Helm cannot create until the hook finishes — a deadlock
+    # that also ends in DeadlineExceeded.
+    #
+    # pre-upgrade on an upgrade: there the ConfigMap, the Secret and the
+    # database all already exist, and the new code must not start against an
+    # un-migrated schema.
+    helm.sh/hook: post-install,pre-upgrade
+    # Weight -5 puts this ahead of any other hook that might be added later.
+    helm.sh/hook-weight: "-5"
+    # before-hook-creation clears the previous Job (Jobs are immutable, so a
+    # second upgrade would otherwise fail on "field is immutable").
+    # hook-succeeded cleans up after a good run but LEAVES A FAILED JOB in
+    # place, which is what lets you read the logs of a migration that broke.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        # NOT the web pods' selector labels.
+        #
+        # The Deployment's podAntiAffinity is `required` and matches on exactly
+        # those labels with topologyKey kubernetes.io/hostname. With a web pod
+        # already on every worker, a Job pod wearing the same labels is
+        # unschedulable — it sits Pending until activeDeadlineSeconds and the
+        # release fails with a timeout that says nothing about affinity:
+        #
+        #     0/3 nodes are available: 1 node(s) had untolerated taint ...,
+        #     2 node(s) didn't satisfy existing pods anti-affinity rules
+        #
+        # Distinct identity keeps the anti-affinity rule about web replicas,
+        # which is all it was ever meant to constrain.
+        {{- include "todo-app.componentSelectorLabels" (list . "migration") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      # Deliberately NOT the chart's ServiceAccount. A hook can run before the
+      # release's normal resources exist, so referencing one produces
+      # "error looking up service account ... not found" and the Job never
+      # schedules. This container needs no API access at all, so the namespace
+      # default account with its token unmounted is both sufficient and safer.
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              echo "waiting for the database"
+              python - <<'PY'
+              import os, sys, time, urllib.parse
+              import psycopg
+
+              url = os.environ["DATABASE_URL"]
+              parsed = urllib.parse.urlparse(url)
+              for attempt in range(1, 31):
+                  try:
+                      psycopg.connect(
+                          host=parsed.hostname,
+                          port=parsed.port or 5432,
+                          user=urllib.parse.unquote(parsed.username or ""),
+                          password=urllib.parse.unquote(parsed.password or ""),
+                          dbname=(parsed.path or "/").lstrip("/"),
+                          connect_timeout=3,
+                      ).close()
+                      print("database is accepting connections")
+                      break
+                  except Exception as exc:
+                      print(f"attempt {attempt}/30: {exc}")
+                      time.sleep(2)
+              else:
+                  sys.exit("database did not become reachable")
+              PY
+              echo "applying migrations"
+              python manage.py migrate --noinput
+              echo "showing final state"
+              python manage.py showmigrations
+          envFrom:
+            - configMapRef:
+                name: {{ include "todo-app.fullname" . }}
+          env:
+            - name: POSTGRES_HOST
+              value: {{ include "todo-app.postgresqlHost" . | quote }}
+            - name: POSTGRES_PORT
+              value: {{ include "todo-app.postgresqlPort" . | quote }}
+            - name: POSTGRES_DB
+              value: {{ include "todo-app.postgresqlDatabase" . | quote }}
+            - name: POSTGRES_USER
+              value: {{ include "todo-app.postgresqlUser" . | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: REDIS_HOST
+              value: {{ include "todo-app.redisHost" . | quote }}
+            - name: REDIS_PORT
+              value: {{ include "todo-app.redisPort" . | quote }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: REDIS_PASSWORD
+            - name: DJANGO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "todo-app.secretName" . }}
+                  key: DJANGO_SECRET_KEY
+            - name: DATABASE_URL
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)"
+            - name: REDIS_URL
+              value: "redis://:$(REDIS_PASSWORD)@$(REDIS_HOST):$(REDIS_PORT)/{{ .Values.redis.external.database }}"
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}

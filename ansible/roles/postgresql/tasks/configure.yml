@@ -1,0 +1,54 @@
+---
+# Templated configuration. Both files notify a restart rather than a reload,
+# because listen_addresses and max_connections cannot be changed without one.
+
+- name: Deploy postgresql.conf
+  ansible.builtin.template:
+    src: postgresql.conf.j2
+    dest: "{{ postgresql_config_dir }}/postgresql.conf"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  notify: Restart postgresql
+
+# A syntax error here leaves the server unable to start, and the failure is only
+# visible in the journal — so it is worth catching. This cannot be done with
+# `validate:` though, for two independent reasons:
+#
+#   * Ansible runs the validation command as the become user, root, and
+#     PostgreSQL refuses to execute as root at all. The check failed before it
+#     ever looked at the file.
+#   * There is no --check-config option. postgres parses it as a GUC assignment
+#     and answers "--check-config requires a value".
+#
+# `postgres -C <param>` has to parse the entire configuration to resolve one
+# value, which makes it the real syntax check: exit 0 on a good file, exit 1
+# naming the offending line on a bad one. Root drives the task and hands the
+# binary to postgres via sudo, and it still runs ahead of the restart handler —
+# so a broken config fails the play rather than leaving a server that cannot
+# come back up.
+- name: Verify the rendered postgresql.conf parses
+  ansible.builtin.command:
+    cmd: >-
+      sudo -u postgres
+      /usr/lib/postgresql/{{ postgresql_version }}/bin/postgres
+      -C listen_addresses
+      -c config_file={{ postgresql_config_dir }}/postgresql.conf
+  changed_when: false
+
+- name: Deploy pg_hba.conf
+  ansible.builtin.template:
+    src: pg_hba.conf.j2
+    dest: "{{ postgresql_config_dir }}/pg_hba.conf"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart postgresql
+
+- name: Ensure the log directory exists
+  ansible.builtin.file:
+    path: /var/log/postgresql
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0750"

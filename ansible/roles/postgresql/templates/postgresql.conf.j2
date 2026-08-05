@@ -1,0 +1,82 @@
+{{ ansible_managed | comment }}
+# Rendered by roles/postgresql. Edit the role, not this file — the next
+# playbook run overwrites anything changed here by hand.
+
+# --- connections ------------------------------------------------------------
+listen_addresses = '{{ postgresql_listen_addresses }}'
+port = {{ postgresql_port }}
+max_connections = {{ postgresql_max_connections }}
+
+# The application pools with CONN_MAX_AGE, so per-connection cost matters less
+# than connection count. Reserve headroom for administration.
+superuser_reserved_connections = 3
+
+# --- memory -----------------------------------------------------------------
+shared_buffers = {{ postgresql_shared_buffers }}
+effective_cache_size = {{ postgresql_effective_cache_size }}
+maintenance_work_mem = {{ postgresql_maintenance_work_mem }}
+work_mem = {{ postgresql_work_mem }}
+wal_buffers = {{ postgresql_wal_buffers }}
+
+# --- write-ahead log --------------------------------------------------------
+# replica rather than minimal: costs very little and means a standby or a
+# pg_basebackup can be added later without a restart.
+wal_level = {{ postgresql_wal_level }}
+max_wal_size = {{ postgresql_max_wal_size }}
+min_wal_size = {{ postgresql_min_wal_size }}
+checkpoint_completion_target = {{ postgresql_checkpoint_completion_target }}
+archive_mode = off
+
+# --- planner ----------------------------------------------------------------
+# The 4.0 default for random_page_cost assumes spinning disks. On SSDs it makes
+# the planner avoid index scans it should be choosing.
+random_page_cost = {{ postgresql_random_page_cost }}
+effective_io_concurrency = {{ postgresql_effective_io_concurrency }}
+default_statistics_target = 100
+
+# --- logging ----------------------------------------------------------------
+logging_collector = on
+log_directory = '/var/log/postgresql'
+log_filename = 'postgresql-%Y-%m-%d.log'
+log_rotation_age = 1d
+log_rotation_size = 100MB
+log_truncate_on_rotation = on
+log_line_prefix = '{{ postgresql_log_line_prefix }}'
+
+# Anything slower than this is logged with its statement — the cheapest possible
+# way to find the query that will eventually cause an incident.
+log_min_duration_statement = {{ postgresql_log_min_duration_statement }}
+log_checkpoints = {{ postgresql_log_checkpoints }}
+log_connections = {{ postgresql_log_connections }}
+log_disconnections = {{ postgresql_log_disconnections }}
+log_lock_waits = {{ postgresql_log_lock_waits }}
+log_temp_files = 0
+log_autovacuum_min_duration = 0
+
+# --- autovacuum -------------------------------------------------------------
+autovacuum = on
+autovacuum_max_workers = 3
+autovacuum_naptime = 30s
+
+# --- statement behaviour ----------------------------------------------------
+# A query still running after five minutes is not going to finish usefully; it
+# is holding locks and connections that other work needs.
+statement_timeout = 300000
+idle_in_transaction_session_timeout = 60000
+lock_timeout = 10000
+
+# --- locale -----------------------------------------------------------------
+datestyle = 'iso, mdy'
+timezone = 'UTC'
+lc_messages = 'C.UTF-8'
+lc_monetary = 'C.UTF-8'
+lc_numeric = 'C.UTF-8'
+lc_time = 'C.UTF-8'
+default_text_search_config = 'pg_catalog.english'
+
+# --- paths ------------------------------------------------------------------
+data_directory = '{{ postgresql_data_dir }}'
+hba_file = '{{ postgresql_config_dir }}/pg_hba.conf'
+ident_file = '{{ postgresql_config_dir }}/pg_ident.conf'
+external_pid_file = '/var/run/postgresql/{{ postgresql_version }}-main.pid'
+unix_socket_directories = '/var/run/postgresql'

@@ -1,0 +1,43 @@
+---
+extends: default
+
+ignore: |
+  .vagrant/
+  .render/
+  .generated/
+  charts/todo-app/templates/
+  .github/workflows/
+
+rules:
+  # 100 is the width the rest of this repository is written to.
+  line-length:
+    max: 120
+    level: warning
+    allow-non-breakable-words: true
+
+  # Ansible and Kubernetes both accept `yes`/`no`/`on`/`off` in places where
+  # they read naturally; forcing true/false everywhere adds noise without
+  # adding clarity.
+  truthy:
+    allowed-values: ["true", "false", "yes", "no"]
+    check-keys: false
+
+  comments:
+    min-spaces-from-content: 1
+
+  comments-indentation: disable
+
+  braces:
+    max-spaces-inside: 1
+
+  brackets:
+    max-spaces-inside: 1
+
+  indentation:
+    spaces: 2
+    indent-sequences: consistent
+
+  # Ansible files conventionally open with `---`; Helm values and Chart.yaml
+  # conventionally do not. Enforcing either way would mean churning one set of
+  # files to satisfy a rule that carries no meaning.
+  document-start: disable

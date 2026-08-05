@@ -1,0 +1,21 @@
+---
+redis_version: 7
+redis_port: 6379
+redis_bind_ip: "0.0.0.0"
+redis_allowed_cidr: "192.168.56.0/24"
+
+redis_maxmemory: "512mb"
+redis_maxmemory_policy: "allkeys-lru"
+
+redis_appendonly: true
+redis_appendfsync: "everysec"
+
+redis_databases: 16
+redis_timeout: 300
+redis_tcp_keepalive: 300
+
+redis_config_file: "/etc/redis/redis.conf"
+redis_data_dir: "/var/lib/redis"
+redis_service: "redis-server"
+
+redis_generated_password_path: "/opt/infra/.generated/redis_password"

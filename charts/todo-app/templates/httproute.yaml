@@ -1,0 +1,50 @@
+{{- if .Values.httpRoute.enabled }}
+{{/*
+The application's routing, and only its routing.
+
+Under Ingress this object would also have carried the listener port, the TLS
+configuration and the ingress class — cluster-level concerns an application
+chart has no business owning. Here the Gateway holds those (see
+k8s/gateway.yaml) and this resource says nothing except "traffic for these
+hostnames and paths belongs to this Service".
+
+Attaching across namespaces is deliberate: the Gateway lives in `gateway`,
+this route lives in `todo`. The Gateway's allowedRoutes selector decides
+whether that attachment is permitted, so the cluster operator keeps control of
+who may publish on the edge without having to review this file.
+*/}}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "todo-app.fullname" . }}
+  labels:
+    {{- include "todo-app.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Values.httpRoute.parentRef.name }}
+      namespace: {{ .Values.httpRoute.parentRef.namespace }}
+      {{- with .Values.httpRoute.parentRef.sectionName }}
+      sectionName: {{ . }}
+      {{- end }}
+
+  {{- with .Values.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ include "todo-app.fullname" . }}
+          port: {{ .Values.service.port }}
+          weight: 100
+      timeouts:
+        # Bounded so a slow backend cannot hold an Envoy worker indefinitely.
+        # Kept above the application's own gunicorn --timeout of 60s, so the
+        # app's timeout is the one that fires and its error is the one logged.
+        request: {{ .Values.httpRoute.timeouts.request }}
+        backendRequest: {{ .Values.httpRoute.timeouts.backendRequest }}
+{{- end }}

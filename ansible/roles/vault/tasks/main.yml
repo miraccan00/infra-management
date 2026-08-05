@@ -1,0 +1,190 @@
+---
+# HashiCorp Vault server.
+#
+# ────────────────────────────────────────────────────────────────────────────
+# THIS ROLE NEVER INITIALIZES OR UNSEALS VAULT. That is deliberate, not an
+# omission.
+#
+# `vault operator init` emits the unseal key shares and the initial root token
+# exactly once. If Ansible ran it, those would pass through Ansible's output,
+# its logs, and whatever CI system invoked it — which is precisely the exposure
+# Vault exists to remove. Automating unseal is worse still: the keys would have
+# to be stored somewhere the automation can read, and a Vault that can unseal
+# itself is a Vault that anyone with host access can unseal.
+#
+# So this role leaves the server running and SEALED. A human runs
+# `scripts/vault-init.sh`, holds the key shares, and unseals. See INSTALL.md.
+# ────────────────────────────────────────────────────────────────────────────
+
+- name: Install prerequisites
+  ansible.builtin.apt:
+    name:
+      - unzip
+      - openssl
+      - jq
+      - libcap2-bin      # setcap, so Vault can mlock without running as root
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the vault group
+  ansible.builtin.group:
+    name: "{{ vault_group }}"
+    system: true
+
+- name: Create the vault user
+  ansible.builtin.user:
+    name: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ vault_home }}"
+    create_home: false
+
+- name: Create directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ vault_home }}", mode: "0755" }
+    # 0700: the raft store holds the encrypted secrets. Vault encrypts them at
+    # rest, but there is no reason for anything else on the host to read them.
+    - { path: "{{ vault_data_dir }}", mode: "0700" }
+    - { path: "{{ vault_config_dir }}", mode: "0750" }
+    # 0755, unlike the other directories here, because this one has to be
+    # traversable. The private keys inside are 0600 and stay that way (see
+    # tls.yml); what the extra bit exposes is the CA and server certificates,
+    # which are 0644 and public by definition — a CA certificate is the thing
+    # every client must read in order to verify the server.
+    #
+    # At 0750 the vagrant user could not enter the directory at all, so
+    # VAULT_CACERT pointed at an unreadable path and the vault CLI died with
+    # "Error loading CA File: permission denied" before it ever reached the
+    # server. That broke vault-init.sh, vault-unseal.sh and vault-configure.sh
+    # for the operator the lab is designed around, while protecting nothing the
+    # file modes were not already protecting.
+    - { path: "{{ vault_tls_dir }}", mode: "0755" }
+    - { path: "{{ vault_log_dir }}", mode: "0750" }
+
+- name: Download Vault
+  ansible.builtin.get_url:
+    url: "https://releases.hashicorp.com/vault/{{ vault_version }}/vault_{{ vault_version }}_linux_{{ lab_arch }}.zip"
+    dest: "/tmp/vault_{{ vault_version }}.zip"
+    mode: "0644"
+
+- name: Unpack Vault
+  ansible.builtin.unarchive:
+    src: "/tmp/vault_{{ vault_version }}.zip"
+    dest: /usr/local/bin
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+    creates: /usr/local/bin/vault
+
+- name: Allow Vault to lock memory without running as root
+  # mlock stops the kernel swapping decrypted secrets to disk. The alternative
+  # is disable_mlock=true, which trades that protection away.
+  community.general.capabilities:
+    path: /usr/local/bin/vault
+    capability: cap_ipc_lock=+ep
+    state: present
+
+- name: Generate TLS material
+  ansible.builtin.import_tasks: tls.yml
+  when: vault_tls_enabled | bool
+  tags: [vault-tls]
+
+- name: Deploy the server configuration
+  ansible.builtin.template:
+    src: vault.hcl.j2
+    dest: "{{ vault_config_dir }}/vault.hcl"
+    owner: "{{ vault_user }}"
+    group: "{{ vault_group }}"
+    mode: "0640"
+  notify: Restart vault
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: vault.service.j2
+    dest: /etc/systemd/system/vault.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart vault
+
+- name: Install the operator environment file
+  # Sourced by the operator scripts so VAULT_ADDR and VAULT_CACERT do not have
+  # to be typed on every command.
+  ansible.builtin.template:
+    src: vault-env.sh.j2
+    dest: /etc/profile.d/vault.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Enable and start Vault
+  ansible.builtin.systemd:
+    name: vault
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply pending configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Allow Vault from the lab subnet only
+  community.general.ufw:
+    rule: allow
+    src: "{{ vault_allowed_cidr }}"
+    port: "{{ item }}"
+    proto: tcp
+    comment: "Vault (roles/vault)"
+  loop:
+    - "{{ vault_port }}"
+    - "{{ vault_cluster_port }}"
+
+- name: Wait for the API to respond
+  # 501 "not initialized" and 503 "sealed" are both SUCCESS here: they prove the
+  # server is up and listening. Anything else means it did not start.
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ vault_port }}/v1/sys/health"
+    validate_certs: false
+    status_code: [200, 429, 472, 473, 501, 503]
+  register: vault_health
+  retries: 15
+  delay: 2
+  until: vault_health is succeeded
+
+- name: Read the seal status
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ vault_port }}/v1/sys/seal-status"
+    validate_certs: false
+    status_code: [200, 503]
+  register: vault_seal
+
+- name: Fetch the CA certificate to the control node
+  # The ClusterSecretStore needs this to trust Vault's certificate. It is a
+  # public certificate, not a secret.
+  ansible.builtin.fetch:
+    src: "{{ vault_tls_dir }}/vault-ca.crt"
+    dest: "{{ vault_ca_fetch_path }}"
+    flat: true
+  when: vault_tls_enabled | bool
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      Vault {{ vault_version }} running on https://{{ vault_host_ip }}:{{ vault_port }} —
+      initialized={{ vault_seal.json.initialized | default('unknown') }},
+      sealed={{ vault_seal.json.sealed | default('unknown') }}.
+      {% if not (vault_seal.json.initialized | default(false)) %}
+      NOT INITIALIZED. Run scripts/vault-init.sh — manual by design.
+      {% elif vault_seal.json.sealed | default(true) %}
+      SEALED. Run scripts/vault-unseal.sh.
+      {% else %}
+      Unsealed and ready.
+      {% endif %}
