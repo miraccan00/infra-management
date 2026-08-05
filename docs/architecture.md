@@ -266,13 +266,25 @@ The registry holds the image; Git holds the desired state; neither holds a
 credential. The `Validate` workflow asserts that last part explicitly — one of
 its steps exists purely to fail if a credential ever reaches production values.
 
-> **Current state, stated plainly.** Argo CD reads this repository and reports
-> `Healthy`, but the running release was installed by Helm directly
-> (`scripts/deploy.sh`), so the live objects carry `meta.helm.sh/release-name:
-> todo` and Argo CD shows them `OutOfSync` — it has not adopted them. Both paths
-> are wired and either works; they are not meant to run at once. Picking one owner
-> is the honest next step, and it is written up in
-> [lesson: two owners for one release](../.claude/lessons/argocd-ownership-and-tracking.md).
+> **Current state, stated plainly.** The diagram above is the intended pipeline.
+> Two halves of it are not yet closed, and neither is visible from the running
+> lab:
+>
+> - **Delivery.** Argo CD reads this repository and reports `Healthy`, but the
+>   running release was installed by Helm directly (`scripts/deploy.sh`), so the
+>   live objects carry `meta.helm.sh/release-name: todo` and Argo CD shows them
+>   `OutOfSync` — it has not adopted them. Both paths are wired and either works;
+>   they are not meant to run at once. Written up in
+>   [lesson: two owners for one release](../.claude/lessons/argocd-ownership-and-tracking.md).
+> - **The image.** The release runs `ghcr.io/miraccan00/helloworldapp:local` — an
+>   image built by hand and loaded into kind. The CI-published `:latest` exists in
+>   the registry and is publicly pullable, but it is an older build. So the
+>   promote job's path from a commit to a running tag has not yet been exercised
+>   end to end.
+>
+> Both are honest gaps rather than defects, and both are one deliberate decision
+> away from closed. They are recorded here so nobody infers from a green lab that
+> the pipeline has run.
 
 ## 6. What a reboot does
 
